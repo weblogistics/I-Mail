@@ -146,6 +146,21 @@ class UnifiedInboxViewModel @Inject constructor(
 
     init {
         sync()
+        // An account added (or removed and re-added) while this screen is alive — it's the
+        // permanent back-stack root, so returning from Add Account never re-runs init — used to sit
+        // empty until the next periodic sync, up to 15 minutes later. (A brand-new install only
+        // looked fine because WorkManager runs a newly enqueued periodic sync immediately.)
+        viewModelScope.launch {
+            var knownIds: Set<String>? = null
+            accountRepository.observeAccounts()
+                .map { accounts -> accounts.map { it.id }.toSet() }
+                .distinctUntilChanged()
+                .collect { ids ->
+                    val added = knownIds?.let { ids - it }.orEmpty()
+                    knownIds = ids
+                    if (added.isNotEmpty()) syncAccounts(added)
+                }
+        }
         // A read/flagged toggle's background push to the server (see MailRepository.setMessageRead)
         // failing used to be silent — surface it the same way any other one-shot info is shown here.
         viewModelScope.launch {
@@ -197,10 +212,21 @@ class UnifiedInboxViewModel @Inject constructor(
 
     fun sync() {
         if (_isSyncing.value) return
+        syncAccounts(onlyIds = null)
+    }
+
+    // How many syncs are in flight — a new account's sync can overlap a manual refresh, and the
+    // spinner must stay up until both finish. Only touched on the main thread (viewModelScope).
+    private var runningSyncs = 0
+
+    /** Syncs every account, or just [onlyIds] when given (a newly added account — see init). */
+    private fun syncAccounts(onlyIds: Set<String>?) {
         viewModelScope.launch {
+            runningSyncs++
             _isSyncing.value = true
-            _syncError.value = null
+            if (onlyIds == null) _syncError.value = null
             val accountsToSync = accountRepository.getAllAccountsOnce()
+                .filter { onlyIds == null || it.id in onlyIds }
 
             // Concurrent, not sequential: one slow/unreachable account (a real possibility —
             // dead server, DNS timeout) used to block the entire refresh for up to the full
@@ -214,9 +240,14 @@ class UnifiedInboxViewModel @Inject constructor(
                     }
             }
 
-            _syncError.value = failures.takeIf { it.isNotEmpty() }?.joinToString("\n")
+            if (failures.isNotEmpty()) {
+                _syncError.value = failures.joinToString("\n")
+            } else if (onlyIds == null) {
+                _syncError.value = null
+            }
             _lastSyncedAt.value = System.currentTimeMillis()
-            _isSyncing.value = false
+            runningSyncs--
+            _isSyncing.value = runningSyncs > 0
         }
     }
 
