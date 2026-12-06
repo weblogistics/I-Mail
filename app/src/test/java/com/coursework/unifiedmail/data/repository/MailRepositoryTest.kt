@@ -830,4 +830,113 @@ class MailRepositoryTest {
         assertTrue(allSucceeded)
         assertEquals(OutboxStatus.SENT, outboxDao.items[id]?.status)
     }
+
+    // --- Saving a copy of sent mail to the Sent folder ---
+
+    private fun seedFolder(fullName: String) {
+        folderDao.folders["$accountId|$fullName"] = FolderEntity(
+            id = "$accountId|$fullName",
+            accountId = accountId,
+            fullName = fullName,
+            displayName = fullName.substringAfterLast('/'),
+        )
+    }
+
+    private suspend fun queueOne(subject: String = "Hi") = repository.queueMessageForSending(
+        accountId,
+        ComposeDraft(to = listOf("dest@example.com"), subject = subject, body = "Body"),
+    )
+
+    @Test
+    fun `a sent message is appended to the auto-detected Sent folder`() = runTest {
+        seedFolder("INBOX")
+        seedFolder("Sent Items")
+        val id = queueOne()
+
+        val warnings = mutableListOf<String>()
+        val allSucceeded = repository.flushOutbox { _, warning -> warnings += warning }
+
+        assertTrue(allSucceeded)
+        assertEquals(OutboxStatus.SENT, outboxDao.items[id]?.status)
+        val (folder, bytes) = imapClient.appendedMessages.single()
+        assertEquals("Sent Items", folder)
+        assertEquals("raw-sent-message", String(bytes))
+        assertEquals(emptyList<String>(), warnings)
+    }
+
+    @Test
+    fun `the account's explicit Sent folder wins over auto-detect`() = runTest {
+        seedFolder("Sent")
+        seedFolder("Archive/Outgoing")
+        accountRepository.accounts[accountId] = accountRepository.accounts[accountId]!!.copy(sentFolderFullName = "Archive/Outgoing")
+        queueOne()
+
+        repository.flushOutbox()
+
+        assertEquals("Archive/Outgoing", imapClient.appendedMessages.single().first)
+    }
+
+    @Test
+    fun `no copy is appended for a provider that files sent mail itself`() = runTest {
+        seedFolder("[Gmail]/Sent Mail")
+        accountRepository.accounts[accountId] = accountRepository.accounts[accountId]!!.copy(smtpHost = "smtp.gmail.com")
+        queueOne()
+
+        repository.flushOutbox()
+
+        assertEquals(0, imapClient.appendedMessages.size)
+    }
+
+    @Test
+    fun `an explicit per-account choice overrides the provider default either way`() = runTest {
+        seedFolder("Sent")
+        accountRepository.accounts[accountId] = accountRepository.accounts[accountId]!!.copy(saveSentCopy = false)
+        queueOne("A")
+        repository.flushOutbox()
+        assertEquals(0, imapClient.appendedMessages.size)
+
+        accountRepository.accounts[accountId] = accountRepository.accounts[accountId]!!.copy(smtpHost = "smtp.office365.com", saveSentCopy = true)
+        queueOne("B")
+        repository.flushOutbox()
+        assertEquals(1, imapClient.appendedMessages.size)
+    }
+
+    @Test
+    fun `a failed append still counts as sent, and reports a warning`() = runTest {
+        seedFolder("Sent")
+        imapClient.appendResult = Result.failure(IOException("connection reset"))
+        val id = queueOne("Quarterly report")
+
+        val warnings = mutableListOf<Pair<String, String>>()
+        val allSucceeded = repository.flushOutbox { item, warning -> warnings += item.subject to warning }
+
+        assertTrue(allSucceeded)
+        assertEquals(OutboxStatus.SENT, outboxDao.items[id]?.status)
+        assertEquals("Quarterly report", warnings.single().first)
+        assertTrue(warnings.single().second.startsWith("Sent, but couldn't save a copy to the Sent folder"))
+        assertEquals(0, repository.observeFailedOutbox().first().size)
+    }
+
+    @Test
+    fun `no Sent folder at all is a warning, not a failure`() = runTest {
+        seedFolder("INBOX")
+        val id = queueOne()
+
+        val outcome = repository.retryOutboxItem(id)
+
+        assertTrue(outcome is SendOutcome.Success)
+        assertTrue((outcome as SendOutcome.Success).sentCopyWarning!!.contains("no Sent folder was found"))
+        assertEquals(0, imapClient.appendedMessages.size)
+    }
+
+    @Test
+    fun `a failed send never appends anything to Sent`() = runTest {
+        seedFolder("Sent")
+        smtpSender.result = Result.failure(RuntimeException("rejected"))
+        queueOne()
+
+        repository.flushOutbox()
+
+        assertEquals(0, imapClient.appendedMessages.size)
+    }
 }

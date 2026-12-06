@@ -29,6 +29,29 @@ class NotificationHelper @Inject constructor(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val channel = NotificationChannel(CHANNEL_ID, "New mail", NotificationManager.IMPORTANCE_DEFAULT)
         context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        val sendIssues = NotificationChannel(SEND_ISSUES_CHANNEL_ID, "Sending problems", NotificationManager.IMPORTANCE_DEFAULT)
+        context.getSystemService(NotificationManager::class.java)?.createNotificationChannel(sendIssues)
+    }
+
+    /**
+     * A message went out but its copy couldn't be filed in the Sent folder (see
+     * MailRepository.saveSentCopy) — background sends have no screen to report that on, and
+     * otherwise the user would only find out by noticing a gap in Sent later.
+     */
+    fun showSentCopyWarning(outboxId: String, subject: String, warning: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ActivityCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+        val title = subject.ifBlank { "(no subject)" }
+        val builder = NotificationCompat.Builder(context, SEND_ISSUES_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setAutoCancel(true)
+            .setContentTitle("Sent: $title")
+            .setContentText(warning)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(warning))
+        NotificationManagerCompat.from(context).notify("sent-copy:$outboxId".hashCode(), builder.build())
     }
 
     fun createIdleServiceChannel() {
@@ -212,5 +235,6 @@ class NotificationHelper @Inject constructor(
     private companion object {
         const val CHANNEL_ID = "new_mail"
         const val IDLE_CHANNEL_ID = "mail_idle_push"
+        const val SEND_ISSUES_CHANNEL_ID = "send_issues"
     }
 }

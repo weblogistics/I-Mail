@@ -45,7 +45,9 @@ class SyncWorker @AssistedInject constructor(
 
         // Backstop for outbox items queued while the app was killed before their own
         // network-constrained send request could be enqueued (see SendOutboxWorker).
-        val outboxOk = mailRepository.flushOutbox()
+        val outboxOk = mailRepository.flushOutbox { item, warning ->
+            notificationHelper.showSentCopyWarning(item.id, item.subject, warning)
+        }
 
         return if (anyFailure || !outboxOk) Result.retry() else Result.success()
     }

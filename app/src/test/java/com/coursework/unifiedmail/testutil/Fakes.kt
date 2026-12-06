@@ -215,6 +215,14 @@ class FakeImapClient : ImapClient {
         lastFetchRawHeadersRequested = uid
         return fetchRawHeadersResult
     }
+
+    var appendResult: Result<Unit> = Result.success(Unit)
+    val appendedMessages = mutableListOf<Pair<String, ByteArray>>()
+
+    override suspend fun appendMessage(config: ImapConfig, folderFullName: String, rawMessage: ByteArray): Result<Unit> {
+        appendedMessages += folderFullName to rawMessage
+        return appendResult
+    }
 }
 
 class FakeAppSettingsProvider : AppSettingsProvider {
@@ -234,9 +242,13 @@ class FakeSmtpSender : SmtpSender {
         queuedResults.addLast(next)
     }
 
-    override suspend fun send(config: SmtpConfig, message: OutgoingMessage): Result<Unit> {
+    /** Stands in for the RFC 822 bytes a real send returns — what ends up appended to Sent. */
+    var sentBytes: ByteArray = "raw-sent-message".toByteArray()
+
+    override suspend fun send(config: SmtpConfig, message: OutgoingMessage): Result<ByteArray> {
         sentMessages.add(message)
-        return if (queuedResults.isNotEmpty()) queuedResults.removeFirst() else result
+        val next = if (queuedResults.isNotEmpty()) queuedResults.removeFirst() else result
+        return next.map { sentBytes }
     }
 }
 

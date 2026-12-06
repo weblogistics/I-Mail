@@ -3,6 +3,7 @@ package com.coursework.unifiedmail.data.remote
 import com.sun.mail.imap.IMAPFolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
 import java.util.Base64
 import java.util.Collections
 import java.util.Date
@@ -18,6 +19,7 @@ import javax.mail.Session
 import javax.mail.UIDFolder
 import javax.mail.internet.ContentType
 import javax.mail.internet.InternetAddress
+import javax.mail.internet.MimeMessage
 import javax.mail.internet.MimePart
 import javax.mail.internet.MimeUtility
 import javax.mail.search.BodyTerm
@@ -212,6 +214,16 @@ interface ImapClient {
         folderFullName: String,
         uid: Long,
     ): Result<String>
+
+    /**
+     * IMAP APPEND of a complete RFC 822 message ([rawMessage]) to [folderFullName], flagged
+     * \Seen — how a sent message gets a copy in the Sent folder (SMTP never files anything).
+     */
+    suspend fun appendMessage(
+        config: ImapConfig,
+        folderFullName: String,
+        rawMessage: ByteArray,
+    ): Result<Unit>
 }
 
 /**
@@ -641,6 +653,30 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                 } finally {
                     folder.close(false)
                 }
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    override suspend fun appendMessage(
+        config: ImapConfig,
+        folderFullName: String,
+        rawMessage: ByteArray,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val session = Session.getInstance(MailSessionFactory.imapProperties(config.security))
+            val store = session.getStore(MailSessionFactory.imapProtocol(config.security))
+            store.connect(config.host, config.port, config.username, config.password)
+            try {
+                val folder = store.getFolder(folderFullName)
+                if (!folder.exists()) error("Sent folder \"$folderFullName\" doesn't exist on the server")
+                // Parsed back from the exact bytes sent, so the copy keeps the same Message-ID
+                // and headers (threading, replies) rather than being a re-serialized lookalike.
+                val copy = MimeMessage(session, ByteArrayInputStream(rawMessage))
+                copy.setFlag(Flags.Flag.SEEN, true)
+                // APPEND works on a closed folder — no need to SELECT it first.
+                folder.appendMessages(arrayOf(copy))
             } finally {
                 store.close()
             }

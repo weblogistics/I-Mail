@@ -2,6 +2,17 @@ package com.coursework.unifiedmail.domain.folders
 
 import com.coursework.unifiedmail.data.local.FolderEntity
 
+/** The per-account folders with an explicit Settings override (AccountEntity.*FolderFullName). */
+enum class SpecialFolderKind(private val needles: List<String>) {
+    SENT(listOf("sent")),
+    TRASH(listOf("trash", "deleted")),
+    ARCHIVE(listOf("archive")),
+    SPAM(listOf("spam", "junk"));
+
+    /** Mirrors MailRepository's find*FolderKey fallback: a case-insensitive match on the server full name. */
+    fun matches(fullName: String): Boolean = needles.any { fullName.contains(it, ignoreCase = true) }
+}
+
 data class FolderTreeNode(
     val folder: FolderEntity,
     val children: List<FolderTreeNode>,
@@ -99,6 +110,49 @@ object FolderTree {
         resolveFolder(folders, archiveFolderFullName) { it.fullName.contains("archive", ignoreCase = true) },
         resolveFolder(folders, spamFolderFullName) { it.fullName.contains("spam", ignoreCase = true) || it.fullName.contains("junk", ignoreCase = true) },
     ).distinctBy { it.id }
+
+    /**
+     * What "Auto-detect" actually resolves to for [kind] — the exact same full-name heuristic as
+     * MailRepository's findSentFolderKey/findTrashFolderKey/findArchiveFolderKey/findSpamFolderKey
+     * (first match in the account's folder order), so the folder picker can show the user which
+     * folder auto-detect will really use instead of leaving it a guess.
+     */
+    fun autoDetect(folders: List<FolderEntity>, kind: SpecialFolderKind): FolderEntity? =
+        folders.firstOrNull { kind.matches(it.fullName) }
+
+    /** Full names of [folder]'s ancestors, nearest first — stops at a parent missing from [folders] (see [build]) and guards against a cyclic parent chain. */
+    fun ancestorFullNames(folder: FolderEntity, folders: List<FolderEntity>): List<String> {
+        val byFullName = folders.associateBy { it.fullName }
+        val result = mutableListOf<String>()
+        var parent = folder.parentFullName?.let { byFullName[it] }
+        while (parent != null && parent.fullName !in result && parent.fullName != folder.fullName) {
+            result += parent.fullName
+            parent = parent.parentFullName?.let { byFullName[it] }
+        }
+        return result
+    }
+
+    /** "Parent › Child › Folder" display path — unambiguous where two folders share a display name (e.g. two "Sent"s under different parents). */
+    fun pathLabel(folder: FolderEntity, folders: List<FolderEntity>): String {
+        val byFullName = folders.associateBy { it.fullName }
+        val names = ancestorFullNames(folder, folders).reversed().mapNotNull { byFullName[it]?.displayName } + folder.displayName
+        return names.joinToString(" › ")
+    }
+
+    /**
+     * The initial collapsed set for a tree picker: every folder that has children starts collapsed
+     * so a large mailbox opens compact, except the ancestors of [keepVisibleFullNames] (the current
+     * selection, say), which start expanded so that folder is visible without hunting for it.
+     */
+    fun initiallyCollapsed(folders: List<FolderEntity>, keepVisibleFullNames: Collection<String>): Set<String> {
+        val parents = folders.mapNotNull { it.parentFullName }.toSet()
+        val byFullName = folders.associateBy { it.fullName }
+        val keepOpen = keepVisibleFullNames
+            .mapNotNull { byFullName[it] }
+            .flatMap { ancestorFullNames(it, folders) }
+            .toSet()
+        return folders.map { it.fullName }.filter { it in parents && it !in keepOpen }.toSet()
+    }
 
     /** Shared by [commonFolders] and [resolveSpecialFolders]: an explicit Settings choice always wins; null falls back to the name-based heuristic. */
     private fun resolveFolder(folders: List<FolderEntity>, configured: String?, heuristic: (FolderEntity) -> Boolean): FolderEntity? =

@@ -27,7 +27,10 @@ import com.coursework.unifiedmail.data.remote.OutgoingMessage
 import com.coursework.unifiedmail.data.remote.SmtpConfig
 import com.coursework.unifiedmail.data.remote.SmtpSender
 import com.coursework.unifiedmail.data.remote.describeMailError
+import com.coursework.unifiedmail.data.remote.shouldSaveSentCopy
 import com.coursework.unifiedmail.data.settings.AppSettingsProvider
+import com.coursework.unifiedmail.domain.folders.FolderTree
+import com.coursework.unifiedmail.domain.folders.SpecialFolderKind
 import com.coursework.unifiedmail.domain.threading.ConversationThreading
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -64,7 +67,12 @@ sealed class SyncOutcome {
 }
 
 sealed class SendOutcome {
-    data object Success : SendOutcome()
+    /**
+     * The message went out. [sentCopyWarning] is set when it was sent fine but filing a copy in
+     * the Sent folder failed (see MailRepository.saveSentCopy) — worth telling the user, but not
+     * a send failure: retrying would send it to everyone a second time.
+     */
+    data class Success(val sentCopyWarning: String? = null) : SendOutcome()
     data class Failure(val reason: String) : SendOutcome()
 }
 
@@ -933,12 +941,16 @@ class MailRepository @Inject constructor(
      * Attempts to send every PENDING/FAILED outbox item. Called both right after composing (via
      * a network-constrained one-time work request) and on every periodic sync, so a message
      * queued while offline still goes out once connectivity returns even if the app was closed.
+     * [onSentCopyWarning] hears about a message that was sent but whose Sent-folder copy couldn't
+     * be saved — the background workers turn that into a notification, since nobody is looking at
+     * a screen when this runs.
      */
-    suspend fun flushOutbox(): Boolean {
+    suspend fun flushOutbox(onSentCopyWarning: suspend (item: OutboxEntity, warning: String) -> Unit = { _, _ -> }): Boolean {
         var allSucceeded = true
         for (item in outboxDao.getUnsent()) {
-            if (sendOutboxItem(item) is SendOutcome.Failure) {
-                allSucceeded = false
+            when (val outcome = sendOutboxItem(item)) {
+                is SendOutcome.Failure -> allSucceeded = false
+                is SendOutcome.Success -> outcome.sentCopyWarning?.let { onSentCopyWarning(item, it) }
             }
         }
         return allSucceeded
@@ -1024,15 +1036,47 @@ class MailRepository @Inject constructor(
 
         val result = smtpSender.send(smtpConfig, outgoing)
         if (result.isSuccess) {
+            // Recorded as SENT before anything else — nothing after this point may ever make a
+            // delivered message look unsent (a retry would send it to everyone again).
             outboxDao.updateStatus(item.id, OutboxStatus.SENT, null)
             deleteOutboxAttachmentFiles(item.id, outboxAttachments)
             outboxItemMutexes.remove(item.id)
-            SendOutcome.Success
+            val warning = if (shouldSaveSentCopy(account)) saveSentCopy(account, password, result.getOrThrow()) else null
+            SendOutcome.Success(sentCopyWarning = warning)
         } else {
             val reason = describeMailError(result.exceptionOrNull() ?: Throwable("Could not send message"), smtpConfig.host)
             outboxDao.updateStatus(item.id, OutboxStatus.FAILED, reason)
             SendOutcome.Failure(reason)
         }
+    }
+
+    /**
+     * Files [rawMessage] (exactly what was just sent) in the account's Sent folder — the explicit
+     * per-account choice, else the same auto-detect findSentFolderKey uses — then refreshes that
+     * folder's local cache so the copy shows up without waiting for the next sync. Best-effort:
+     * returns a user-facing reason on failure instead of throwing, since the send itself already
+     * succeeded. Null means the copy was saved.
+     */
+    private suspend fun saveSentCopy(account: AccountEntity, password: String, rawMessage: ByteArray): String? {
+        val folders = folderDao.getForAccount(account.id)
+        val sentFullName = account.sentFolderFullName
+            ?: FolderTree.autoDetect(folders, SpecialFolderKind.SENT)?.fullName
+            ?: return "Sent, but no Sent folder was found to save a copy in — choose one in the account's settings"
+        val imapConfig = ImapConfig(
+            host = account.imapHost,
+            port = account.imapPort,
+            security = account.imapSecurity,
+            username = account.username,
+            password = password,
+        )
+        val appended = imapClient.appendMessage(imapConfig, sentFullName, rawMessage)
+        appended.exceptionOrNull()?.let { error ->
+            return "Sent, but couldn't save a copy to the Sent folder: ${describeMailError(error, account.imapHost)}"
+        }
+        if (folders.any { it.fullName == sentFullName }) {
+            runCatching { syncFolder(account.id, localFolderKey(sentFullName)) }
+        }
+        return null
     }
 
     /** Shared by a successful send (its outbox row is about to become SENT) and [discardOutboxItem] (the row is being dropped outright) — both need the same private-storage copies gone, not just the DB rows. */

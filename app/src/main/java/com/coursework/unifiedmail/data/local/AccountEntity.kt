@@ -31,6 +31,10 @@ data class AccountEntity(
     val archiveFolderFullName: String? = null,
     val spamFolderFullName: String? = null,
     val sentFolderFullName: String? = null,
+    // Whether a successful send also IMAP-APPENDs a copy to the Sent folder. Null = automatic:
+    // off for providers whose SMTP server already files sent mail itself (Gmail, Microsoft —
+    // an extra copy would duplicate), on everywhere else. See shouldSaveSentCopy.
+    val saveSentCopy: Boolean? = null,
     val signature: String? = null,
     val createdAtEpochMillis: Long,
 )

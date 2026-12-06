@@ -11,6 +11,7 @@ import com.coursework.unifiedmail.data.remote.MailConnectionTester
 import com.coursework.unifiedmail.data.remote.MailServerDefaults
 import com.coursework.unifiedmail.data.remote.MailTestResult
 import com.coursework.unifiedmail.data.remote.SmtpConfig
+import com.coursework.unifiedmail.data.remote.providerSavesSentMailAutomatically
 import com.coursework.unifiedmail.data.repository.AccountRepository
 import com.coursework.unifiedmail.data.repository.MailRepository
 import com.coursework.unifiedmail.data.repository.SyncOutcome
@@ -42,6 +43,8 @@ data class EditAccountUiState(
     val archiveFolderFullName: String? = null,
     val spamFolderFullName: String? = null,
     val sentFolderFullName: String? = null,
+    // Null = automatic by provider (see shouldSaveSentCopy); only an explicit override is stored.
+    val saveSentCopy: Boolean? = null,
     val signature: String = "",
     val connectionStatus: ConnectionCheckStatus = ConnectionCheckStatus.IDLE,
     val connectionMessage: String? = null,
@@ -110,6 +113,7 @@ class EditAccountViewModel @Inject constructor(
                         archiveFolderFullName = account.archiveFolderFullName,
                         spamFolderFullName = account.spamFolderFullName,
                         sentFolderFullName = account.sentFolderFullName,
+                        saveSentCopy = account.saveSentCopy,
                         signature = account.signature.orEmpty(),
                     )
                 }
@@ -137,6 +141,16 @@ class EditAccountViewModel @Inject constructor(
     fun onArchiveFolderChange(fullName: String?) = _uiState.update { it.copy(archiveFolderFullName = fullName) }
     fun onSpamFolderChange(fullName: String?) = _uiState.update { it.copy(spamFolderFullName = fullName) }
     fun onSentFolderChange(fullName: String?) = _uiState.update { it.copy(sentFolderFullName = fullName) }
+
+    /**
+     * Stores an explicit choice only when it differs from what this account's provider gets
+     * automatically — choosing the automatic value goes back to "automatic", so it keeps tracking
+     * the provider if the SMTP host is changed later.
+     */
+    fun onSaveSentCopyChange(value: Boolean) = _uiState.update {
+        val automatic = !providerSavesSentMailAutomatically(it.smtpHost)
+        it.copy(saveSentCopy = if (value == automatic) null else value)
+    }
     fun onSignatureChange(value: String) = _uiState.update { it.copy(signature = value) }
 
     fun requestDelete() = _uiState.update { it.copy(showDeleteConfirmation = true) }
@@ -216,6 +230,7 @@ class EditAccountViewModel @Inject constructor(
                 archiveFolderFullName = state.archiveFolderFullName,
                 spamFolderFullName = state.spamFolderFullName,
                 sentFolderFullName = state.sentFolderFullName,
+                saveSentCopy = state.saveSentCopy,
                 signature = state.signature.takeIf { it.isNotBlank() },
             )
             accountRepository.updateAccount(updated, newPassword = state.password.takeIf { it.isNotBlank() })

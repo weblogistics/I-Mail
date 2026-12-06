@@ -146,4 +146,59 @@ class FolderTreeTest {
 
         assertEquals(emptyList<String>(), resolved.map { it.fullName })
     }
+
+    private val gmailLike = listOf(
+        folder("INBOX"),
+        folder("[Gmail]/Sent Mail", parentFullName = "[Gmail]"),
+        folder("[Gmail]", parentFullName = null),
+        folder("Projects"),
+        folder("Projects/Sent", parentFullName = "Projects"),
+        folder("Projects/Client/Archive", parentFullName = "Projects/Client"),
+        folder("Projects/Client", parentFullName = "Projects"),
+    )
+
+    @Test
+    fun `autoDetect uses the first full-name match, like MailRepository`() {
+        assertEquals("[Gmail]/Sent Mail", FolderTree.autoDetect(gmailLike, SpecialFolderKind.SENT)?.fullName)
+        assertEquals("Projects/Client/Archive", FolderTree.autoDetect(gmailLike, SpecialFolderKind.ARCHIVE)?.fullName)
+        assertEquals(null, FolderTree.autoDetect(gmailLike, SpecialFolderKind.SPAM))
+        assertEquals("Junk E-mail", FolderTree.autoDetect(listOf(folder("Junk E-mail")), SpecialFolderKind.SPAM)?.fullName)
+        assertEquals("Deleted Items", FolderTree.autoDetect(listOf(folder("Deleted Items")), SpecialFolderKind.TRASH)?.fullName)
+    }
+
+    @Test
+    fun `pathLabel disambiguates folders with the same display name`() {
+        val projectsSent = gmailLike.first { it.fullName == "Projects/Sent" }
+        assertEquals("Projects › Sent", FolderTree.pathLabel(projectsSent, gmailLike))
+        val deep = gmailLike.first { it.fullName == "Projects/Client/Archive" }
+        assertEquals("Projects › Client › Archive", FolderTree.pathLabel(deep, gmailLike))
+        assertEquals("INBOX", FolderTree.pathLabel(gmailLike.first(), gmailLike))
+    }
+
+    @Test
+    fun `ancestorFullNames stops at a missing parent and survives a cycle`() {
+        val orphan = folder("Gone/Child", parentFullName = "Gone")
+        assertEquals(emptyList<String>(), FolderTree.ancestorFullNames(orphan, listOf(orphan)))
+
+        val a = folder("A", parentFullName = "B")
+        val b = folder("B", parentFullName = "A")
+        assertEquals(listOf("B"), FolderTree.ancestorFullNames(a, listOf(a, b)))
+    }
+
+    @Test
+    fun `initiallyCollapsed collapses parents except the selection's ancestors`() {
+        val collapsed = FolderTree.initiallyCollapsed(gmailLike, listOf("Projects/Client/Archive"))
+        assertEquals(setOf("[Gmail]"), collapsed)
+
+        val nothingSelected = FolderTree.initiallyCollapsed(gmailLike, emptyList())
+        assertEquals(setOf("[Gmail]", "Projects", "Projects/Client"), nothingSelected)
+    }
+
+    @Test
+    fun `collapsed tree still shows the selected folder`() {
+        val collapsed = FolderTree.initiallyCollapsed(gmailLike, listOf("Projects/Client/Archive"))
+        val visible = FolderTree.flattenVisible(FolderTree.build(gmailLike), collapsed).map { it.folder.fullName }
+        assertEquals(true, "Projects/Client/Archive" in visible)
+        assertEquals(false, "[Gmail]/Sent Mail" in visible)
+    }
 }

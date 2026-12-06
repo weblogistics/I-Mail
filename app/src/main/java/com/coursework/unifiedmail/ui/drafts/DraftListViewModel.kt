@@ -49,7 +49,7 @@ class DraftListViewModel @Inject constructor(
         viewModelScope.launch {
             _retryingId.value = outboxId
             when (val result = mailRepository.retryOutboxItem(outboxId)) {
-                is SendOutcome.Success -> _infoMessage.value = "Message sent"
+                is SendOutcome.Success -> _infoMessage.value = result.sentCopyWarning ?: "Message sent"
                 is SendOutcome.Failure -> _infoMessage.value = result.reason
             }
             _retryingId.value = null

@@ -43,6 +43,11 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.coursework.unifiedmail.ui.components.FlatTextField
 import com.coursework.unifiedmail.ui.components.PasswordField
+import com.coursework.unifiedmail.data.local.FolderEntity
+import com.coursework.unifiedmail.data.remote.providerSavesSentMailAutomatically
+import com.coursework.unifiedmail.domain.folders.FolderTree
+import com.coursework.unifiedmail.domain.folders.SpecialFolderKind
+import com.coursework.unifiedmail.ui.components.FolderTreePickerDialog
 import com.coursework.unifiedmail.ui.components.RadioOptionDialog
 import com.coursework.unifiedmail.ui.components.SecurityChipRow
 import com.coursework.unifiedmail.ui.components.SectionLabel
@@ -63,11 +68,11 @@ fun EditAccountScreen(
     var showEmptyTrashConfirmation by remember { mutableStateOf(false) }
 
     if (showTrashDialog) {
-        RadioOptionDialog(
+        FolderTreePickerDialog(
             title = "Trash folder",
-            options = listOf(null) + state.folders.map { it.fullName },
-            selected = state.trashFolderFullName,
-            labelFor = { fullName -> state.folders.firstOrNull { it.fullName == fullName }?.displayName ?: "Auto-detect" },
+            folders = state.folders,
+            selectedFullName = state.trashFolderFullName,
+            autoDetected = FolderTree.autoDetect(state.folders, SpecialFolderKind.TRASH),
             onDismiss = { showTrashDialog = false },
             onSelect = {
                 viewModel.onTrashFolderChange(it)
@@ -87,11 +92,11 @@ fun EditAccountScreen(
         )
     }
     if (showArchiveDialog) {
-        RadioOptionDialog(
+        FolderTreePickerDialog(
             title = "Archive folder",
-            options = listOf(null) + state.folders.map { it.fullName },
-            selected = state.archiveFolderFullName,
-            labelFor = { fullName -> state.folders.firstOrNull { it.fullName == fullName }?.displayName ?: "Auto-detect" },
+            folders = state.folders,
+            selectedFullName = state.archiveFolderFullName,
+            autoDetected = FolderTree.autoDetect(state.folders, SpecialFolderKind.ARCHIVE),
             onDismiss = { showArchiveDialog = false },
             onSelect = {
                 viewModel.onArchiveFolderChange(it)
@@ -100,11 +105,11 @@ fun EditAccountScreen(
         )
     }
     if (showSpamDialog) {
-        RadioOptionDialog(
+        FolderTreePickerDialog(
             title = "Spam folder",
-            options = listOf(null) + state.folders.map { it.fullName },
-            selected = state.spamFolderFullName,
-            labelFor = { fullName -> state.folders.firstOrNull { it.fullName == fullName }?.displayName ?: "Auto-detect" },
+            folders = state.folders,
+            selectedFullName = state.spamFolderFullName,
+            autoDetected = FolderTree.autoDetect(state.folders, SpecialFolderKind.SPAM),
             onDismiss = { showSpamDialog = false },
             onSelect = {
                 viewModel.onSpamFolderChange(it)
@@ -113,11 +118,11 @@ fun EditAccountScreen(
         )
     }
     if (showSentDialog) {
-        RadioOptionDialog(
+        FolderTreePickerDialog(
             title = "Sent folder",
-            options = listOf(null) + state.folders.map { it.fullName },
-            selected = state.sentFolderFullName,
-            labelFor = { fullName -> state.folders.firstOrNull { it.fullName == fullName }?.displayName ?: "Auto-detect" },
+            folders = state.folders,
+            selectedFullName = state.sentFolderFullName,
+            autoDetected = FolderTree.autoDetect(state.folders, SpecialFolderKind.SENT),
             onDismiss = { showSentDialog = false },
             onSelect = {
                 viewModel.onSentFolderChange(it)
@@ -251,7 +256,31 @@ fun EditAccountScreen(
                     .clickable(onClick = { showSentDialog = true }),
                 headlineContent = { Text("Sent folder") },
                 supportingContent = {
-                    Text(state.folders.firstOrNull { it.fullName == state.sentFolderFullName }?.displayName ?: "Auto-detect")
+                    Text(specialFolderLabel(state.folders, state.sentFolderFullName, SpecialFolderKind.SENT))
+                },
+            )
+            val providerFilesSentMail = providerSavesSentMailAutomatically(state.smtpHost)
+            ListItem(
+                modifier = Modifier.fillMaxWidth(),
+                headlineContent = { Text("Save a copy of sent mail") },
+                supportingContent = {
+                    Text(
+                        when {
+                            state.saveSentCopy == null && providerFilesSentMail ->
+                                "Off — this provider already files sent mail in Sent itself"
+                            state.saveSentCopy == null -> "Copies each sent message into the Sent folder above"
+                            state.saveSentCopy == true && providerFilesSentMail ->
+                                "On — this provider already files sent mail itself, so expect duplicates"
+                            state.saveSentCopy == true -> "Copies each sent message into the Sent folder above"
+                            else -> "Off — sent mail won't appear in Sent unless the server files it"
+                        },
+                    )
+                },
+                trailingContent = {
+                    Switch(
+                        checked = state.saveSentCopy ?: !providerFilesSentMail,
+                        onCheckedChange = viewModel::onSaveSentCopyChange,
+                    )
                 },
             )
             ListItem(
@@ -260,7 +289,7 @@ fun EditAccountScreen(
                     .clickable(onClick = { showTrashDialog = true }),
                 headlineContent = { Text("Trash folder") },
                 supportingContent = {
-                    Text(state.folders.firstOrNull { it.fullName == state.trashFolderFullName }?.displayName ?: "Auto-detect")
+                    Text(specialFolderLabel(state.folders, state.trashFolderFullName, SpecialFolderKind.TRASH))
                 },
             )
             ListItem(
@@ -269,7 +298,7 @@ fun EditAccountScreen(
                     .clickable(onClick = { showArchiveDialog = true }),
                 headlineContent = { Text("Archive folder") },
                 supportingContent = {
-                    Text(state.folders.firstOrNull { it.fullName == state.archiveFolderFullName }?.displayName ?: "Auto-detect")
+                    Text(specialFolderLabel(state.folders, state.archiveFolderFullName, SpecialFolderKind.ARCHIVE))
                 },
             )
             ListItem(
@@ -278,7 +307,7 @@ fun EditAccountScreen(
                     .clickable(onClick = { showSpamDialog = true }),
                 headlineContent = { Text("Spam folder") },
                 supportingContent = {
-                    Text(state.folders.firstOrNull { it.fullName == state.spamFolderFullName }?.displayName ?: "Auto-detect")
+                    Text(specialFolderLabel(state.folders, state.spamFolderFullName, SpecialFolderKind.SPAM))
                 },
             )
             FlatTextField(
@@ -389,4 +418,18 @@ fun EditAccountScreen(
             }
         }
     }
+}
+
+/**
+ * Settings-row caption for a special-folder choice: the full "Parent › Child" path rather than a
+ * bare display name, so it's unambiguous which folder is set; "Auto-detect" also says which folder
+ * that currently resolves to.
+ */
+private fun specialFolderLabel(folders: List<FolderEntity>, configuredFullName: String?, kind: SpecialFolderKind): String {
+    if (configuredFullName != null) {
+        val folder = folders.firstOrNull { it.fullName == configuredFullName } ?: return "$configuredFullName (not found on server)"
+        return FolderTree.pathLabel(folder, folders)
+    }
+    val detected = FolderTree.autoDetect(folders, kind) ?: return "Auto-detect (no matching folder found)"
+    return "Auto-detect (${FolderTree.pathLabel(detected, folders)})"
 }

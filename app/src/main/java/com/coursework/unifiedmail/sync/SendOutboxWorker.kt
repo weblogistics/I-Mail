@@ -14,8 +14,13 @@ class SendOutboxWorker @AssistedInject constructor(
     @Assisted context: Context,
     @Assisted params: WorkerParameters,
     private val mailRepository: MailRepository,
+    private val notificationHelper: NotificationHelper,
 ) : CoroutineWorker(context, params) {
 
-    override suspend fun doWork(): Result =
-        if (mailRepository.flushOutbox()) Result.success() else Result.retry()
+    override suspend fun doWork(): Result {
+        val allSent = mailRepository.flushOutbox { item, warning ->
+            notificationHelper.showSentCopyWarning(item.id, item.subject, warning)
+        }
+        return if (allSent) Result.success() else Result.retry()
+    }
 }

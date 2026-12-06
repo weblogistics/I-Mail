@@ -2,6 +2,7 @@ package com.coursework.unifiedmail.data.remote
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.util.Date
 import javax.activation.DataHandler
 import javax.inject.Inject
@@ -36,14 +37,18 @@ data class OutgoingMessage(
     val attachments: List<OutgoingAttachment> = emptyList(),
 )
 
-/** Behind an interface so MailRepository can be unit-tested against a fake instead of real SMTP. */
+/**
+ * Behind an interface so MailRepository can be unit-tested against a fake instead of real SMTP.
+ * [send] returns the exact RFC 822 bytes that went out (Message-ID, Date and Bcc included), so a
+ * copy can be filed in the Sent folder that is the same message the recipients got.
+ */
 interface SmtpSender {
-    suspend fun send(config: SmtpConfig, message: OutgoingMessage): Result<Unit>
+    suspend fun send(config: SmtpConfig, message: OutgoingMessage): Result<ByteArray>
 }
 
 class SmtpSenderImpl @Inject constructor() : SmtpSender {
 
-    override suspend fun send(config: SmtpConfig, message: OutgoingMessage): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun send(config: SmtpConfig, message: OutgoingMessage): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             val session = Session.getInstance(MailSessionFactory.smtpProperties(config.security))
             val mimeMessage = MimeMessage(session).apply {
@@ -83,6 +88,10 @@ class SmtpSenderImpl @Inject constructor() : SmtpSender {
             } finally {
                 transport.close()
             }
+            // sendMessage has already run saveChanges (Message-ID, MIME headers), so this is
+            // byte-for-byte what was sent. Unlike the SMTP transfer, this keeps the Bcc header —
+            // the sender's own Sent copy should still show who was Bcc'd, as every client does.
+            ByteArrayOutputStream().also { mimeMessage.writeTo(it) }.toByteArray()
         }
     }
 
