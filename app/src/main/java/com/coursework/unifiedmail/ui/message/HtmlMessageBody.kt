@@ -16,7 +16,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 /**
  * Renders a message's raw HTML. JavaScript stays permanently disabled — the actual security
- * boundary here, not just a default — and remote images are blocked unless [showRemoteContent]
+ * boundary here, not just a default — and all remote content (images, stylesheets, fonts,
+ * frames) is blocked unless [showRemoteContent]
  * is true (the "Show remote content" toggle: privacy/tracking-pixel protection, same default
  * every real email client ships with). Tapping a link opens the system browser instead of
  * navigating this WebView away from the message; long-pressing one reports its target URL via
@@ -42,6 +43,11 @@ fun HtmlMessageBody(
             WebView(context).apply {
                 settings.javaScriptEnabled = false
                 settings.loadsImagesAutomatically = true
+                // blockNetworkImage alone only stops <img>/CSS images — remote stylesheets,
+                // fonts, <iframe>s etc. would still be fetched and leak "opened" to the sender.
+                // Block every network load until the user opts in. Inline (cid:) images are
+                // already data: URIs (see ImapClientImpl) and are unaffected.
+                settings.blockNetworkLoads = !showRemoteContent
                 settings.blockNetworkImage = !showRemoteContent
                 settings.textZoom = textZoomPercent
                 // Fit fixed-width (typically 600–700px) newsletter layouts to the pane rather than
@@ -78,7 +84,14 @@ fun HtmlMessageBody(
             }
         },
         update = { webView ->
-            webView.settings.blockNetworkImage = !showRemoteContent
+            val blockRemote = !showRemoteContent
+            if (webView.settings.blockNetworkLoads != blockRemote) {
+                webView.settings.blockNetworkLoads = blockRemote
+                // Unlike blockNetworkImage, lifting blockNetworkLoads doesn't re-fetch anything
+                // already blocked on the loaded page — force the reload below.
+                if (!blockRemote) webView.tag = null
+            }
+            webView.settings.blockNetworkImage = blockRemote
             webView.settings.textZoom = textZoomPercent
             // update runs on every recomposition of the caller (an attachment download starting,
             // a snackbar...), and reloading the same HTML reset the scroll position and flashed.
