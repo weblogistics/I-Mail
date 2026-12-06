@@ -20,6 +20,7 @@ import com.coursework.unifiedmail.data.settings.AppSettings
 import com.coursework.unifiedmail.data.settings.SettingsRepository
 import com.coursework.unifiedmail.data.settings.ThemeMode
 import com.coursework.unifiedmail.data.share.ContactShortcuts
+import com.coursework.unifiedmail.data.share.isAcceptableSharedUri
 import com.coursework.unifiedmail.ui.nav.MailNavGraph
 import com.coursework.unifiedmail.ui.theme.UnifiedMailTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -108,11 +109,14 @@ class MainActivity : ComponentActivity() {
     /** The shared file(s)' content:// Uris for an ACTION_SEND/ACTION_SEND_MULTIPLE [intent] — empty for any other action (including a plain launch, or a text-only share with no attached file). */
     private fun sharedFileUris(intent: Intent?): List<Uri> {
         val source = intent ?: return emptyList()
-        return when (source.action) {
+        val uris = when (source.action) {
             Intent.ACTION_SEND -> IntentCompat.getParcelableExtra(source, Intent.EXTRA_STREAM, Uri::class.java)?.let { listOf(it) } ?: emptyList()
             Intent.ACTION_SEND_MULTIPLE -> IntentCompat.getParcelableArrayListExtra(source, Intent.EXTRA_STREAM, Uri::class.java) ?: emptyList()
             else -> emptyList()
         }
+        // Untrusted input read with our own permissions — drop file:// and our own providers'
+        // Uris so another app can't get our private files attached (see isAcceptableSharedUri).
+        return uris.filter { isAcceptableSharedUri(it.scheme, it.authority, packageName) }
     }
 
     // Declared in the manifest since Milestone 1, but declaring it alone doesn't grant it on

@@ -10,6 +10,7 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import com.coursework.unifiedmail.data.remote.DownloadedAttachment
+import com.coursework.unifiedmail.data.share.isAcceptableSharedUri
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -108,7 +109,8 @@ class AttachmentStorage @Inject constructor(
 
     private fun cacheFile(attachmentId: String, fileName: String): File {
         val dir = cacheDir(attachmentId).apply { mkdirs() }
-        return File(dir, fileName)
+        // fileName is the sender's MIME filename — never trusted as a path (see safeFileName).
+        return childFileWithin(dir, safeFileName(fileName))
     }
 
     /**
@@ -151,7 +153,7 @@ class AttachmentStorage @Inject constructor(
 
         val resolver = context.contentResolver
         val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, attachment.fileName)
+            put(MediaStore.Downloads.DISPLAY_NAME, safeFileName(attachment.fileName))
             put(MediaStore.Downloads.MIME_TYPE, viewerMimeType(attachment))
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
@@ -171,8 +173,12 @@ class AttachmentStorage @Inject constructor(
      * null if the resolver can't open the Uri (e.g. the source app revoked the grant).
      */
     suspend fun copyForOutbox(uri: Uri, outboxId: String): PickedAttachment? = withContext(Dispatchers.IO) {
+        // Second line of defense behind MainActivity's share filter: never read our own private
+        // files (file://, or our own providers) into an outgoing message.
+        if (!isAcceptableSharedUri(uri.scheme, uri.authority, context.packageName)) return@withContext null
         val resolver = context.contentResolver
-        val fileName = queryDisplayName(uri) ?: "attachment"
+        // DISPLAY_NAME is whatever the providing app says it is — sanitized like a MIME filename.
+        val fileName = safeFileName(queryDisplayName(uri))
         val mimeType = resolver.getType(uri)
         val dir = File(context.filesDir, "outbox_attachments/$outboxId").apply { mkdirs() }
         val file = uniqueFile(dir, fileName)
@@ -190,9 +196,10 @@ class AttachmentStorage @Inject constructor(
      */
     suspend fun copyDownloadedForOutbox(downloaded: DownloadedAttachment, outboxId: String): PickedAttachment = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, "outbox_attachments/$outboxId").apply { mkdirs() }
-        val file = uniqueFile(dir, downloaded.fileName)
+        val fileName = safeFileName(downloaded.fileName)
+        val file = uniqueFile(dir, fileName)
         file.writeBytes(downloaded.bytes)
-        PickedAttachment(fileName = downloaded.fileName, mimeType = downloaded.mimeType, sizeBytes = file.length(), localFilePath = file.absolutePath)
+        PickedAttachment(fileName = fileName, mimeType = downloaded.mimeType, sizeBytes = file.length(), localFilePath = file.absolutePath)
     }
 
     /** Removes a completed/abandoned outbox item's private attachment copies. */
@@ -212,10 +219,10 @@ class AttachmentStorage @Inject constructor(
         val base = if (dotIndex > 0) fileName.substring(0, dotIndex) else fileName
         val extension = if (dotIndex > 0) fileName.substring(dotIndex) else ""
 
-        var candidate = File(dir, fileName)
+        var candidate = childFileWithin(dir, fileName)
         var counter = 1
         while (candidate.exists()) {
-            candidate = File(dir, "$base ($counter)$extension")
+            candidate = childFileWithin(dir, "$base ($counter)$extension")
             counter++
         }
         return candidate
