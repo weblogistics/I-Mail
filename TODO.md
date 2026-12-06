@@ -102,6 +102,29 @@ default send account, bulk move, outbox retry/discard, Add Account disclosure, a
       it's read (`MainActivity.kt`) explaining it's untrusted input and why that's acceptable here
       (only ever pre-fills a fully editable, review-before-send field). Pushed.
 
+## Follow-up from the third audit (2026-12-05)
+
+A security-focused pass over file handling, the share entry point, and HTML rendering.
+
+- [x] **Attachment filenames were used as raw paths.** A sender-controlled MIME filename (or a
+      sharing app's `DISPLAY_NAME`) like `../../shared_prefs/x.xml` went straight into
+      `File(dir, fileName)`, letting it write outside the attachment cache — including into the
+      app's private storage. Fixed: `safeFileName()` (`data/files/SafeFileName.kt`) reduces every
+      such name to one safe path segment, and `childFileWithin()` refuses anything that still
+      resolves outside its directory; applied at every `AttachmentStorage` write. Tested
+      (`SafeFileNameTest`) and pushed.
+- [x] **The share entry point would attach the app's own private files.** `MainActivity` is
+      exported, and `EXTRA_STREAM` Uris are read with this app's permissions, so another app could
+      hand it `file:///data/data/<us>/...` or one of our own FileProvider Uris (with "To"
+      pre-filled via `EXTRA_SHORTCUT_ID`). Fixed: `isAcceptableSharedUri()`
+      (`data/share/SharedUriPolicy.kt`) accepts only `content://` Uris from other apps' providers,
+      checked in `MainActivity` and again in `AttachmentStorage.copyForOutbox`. Tested
+      (`SharedUriPolicyTest`) and pushed.
+- [x] **"Show remote content" off still loaded remote stylesheets/fonts/frames.** Only
+      `blockNetworkImage` was set, so a tracking `<link rel=stylesheet>` still fired. Fixed:
+      `HtmlMessageBody` now sets `blockNetworkLoads` too, reloading the message when the user opts
+      in. Checked on-device; pushed.
+
 ## Deferred — worth revisiting only if it actually becomes a complaint
 
 Correct as-is today; the cost of fixing is real (see strategy) and nobody's reported friction yet.
