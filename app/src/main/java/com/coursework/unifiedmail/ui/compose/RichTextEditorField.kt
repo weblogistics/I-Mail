@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconToggleButton
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
@@ -117,6 +118,12 @@ fun RichTextEditorField(
                 Icon(Icons.Filled.Link, contentDescription = "Insert link")
             }
         }
+        // Marks where the typing area starts — without it the toolbar and the empty field just
+        // below it read as one blank region, and people tapped the gap rather than the field.
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.outlineVariant,
+            modifier = Modifier.fillMaxWidth(),
+        )
         // The field keeps its own TextFieldValue rather than rebuilding one from [runs] each
         // composition. Rebuilding dropped the IME's composition range (the underlined
         // word-in-progress) on every keystroke, and the view-model state arrives a frame late via
@@ -165,6 +172,8 @@ fun RichTextEditorField(
                 coroutineScope.launch { bringIntoViewRequester.bringIntoView(target) }
             },
             textStyle = LocalTextStyle.current.copy(color = MaterialTheme.colorScheme.onSurface),
+            // At least two lines, so the empty field reads as a box to type in, not just another one-line row.
+            minLines = 2,
             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Text,
@@ -184,7 +193,9 @@ fun RichTextEditorField(
                     visualTransformation = VisualTransformation.None,
                     interactionSource = interactionSource,
                     colors = colors,
-                    contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(),
+                    // The default 16dp top padding, under the toolbar's 48dp buttons, left a
+                    // large blank gap above the first line.
+                    contentPadding = TextFieldDefaults.contentPaddingWithoutLabel(top = 8.dp),
                 )
             },
         )
