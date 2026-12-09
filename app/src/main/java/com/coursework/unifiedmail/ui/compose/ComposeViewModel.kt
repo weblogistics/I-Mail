@@ -48,6 +48,10 @@ data class ComposeUiState(
     val subject: String = "",
     val bodyRuns: List<TextRun> = emptyList(),
     val bodySelection: TextRange = TextRange.Zero,
+    // How many edits the body field itself has reported (see onBodyValueChange) — lets
+    // RichTextEditorField tell a state that's merely lagging behind its latest keystrokes apart
+    // from a genuine outside change (prefill, draft load, bullet/link toggles).
+    val bodyFieldEdits: Int = 0,
     val pendingStyle: PendingStyle = PendingStyle(),
     val showLinkDialog: Boolean = false,
     // Set only when forwarding a message that has an HTML body — shown read-only below the
@@ -361,11 +365,12 @@ class ComposeViewModel @Inject constructor(
     fun onBodyValueChange(new: TextFieldValue) {
         _uiState.update { current ->
             val oldText = RichText.plainTextOf(current.bodyRuns)
+            val edits = current.bodyFieldEdits + 1
             if (new.text == oldText) {
-                current.copy(bodySelection = new.selection)
+                current.copy(bodySelection = new.selection, bodyFieldEdits = edits)
             } else {
                 val newRuns = RichText.reconcileEdit(current.bodyRuns, oldText, new.text, current.pendingStyle)
-                current.copy(bodyRuns = newRuns, bodySelection = new.selection)
+                current.copy(bodyRuns = newRuns, bodySelection = new.selection, bodyFieldEdits = edits)
             }
         }
     }

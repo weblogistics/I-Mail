@@ -242,6 +242,7 @@ fun ComposeScreen(
             RichTextEditorField(
                 runs = state.bodyRuns,
                 selection = state.bodySelection,
+                fieldEdits = state.bodyFieldEdits,
                 pendingStyle = state.pendingStyle,
                 onValueChange = viewModel::onBodyValueChange,
                 onToggleBold = viewModel::toggleBold,

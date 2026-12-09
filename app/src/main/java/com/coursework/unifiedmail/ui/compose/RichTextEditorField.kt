@@ -27,8 +27,12 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -48,6 +52,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.coursework.unifiedmail.domain.richtext.PendingStyle
+import com.coursework.unifiedmail.domain.richtext.RichText
 import com.coursework.unifiedmail.domain.richtext.TextRun
 import kotlinx.coroutines.launch
 
@@ -62,6 +67,7 @@ import kotlinx.coroutines.launch
 fun RichTextEditorField(
     runs: List<TextRun>,
     selection: TextRange,
+    fieldEdits: Int,
     pendingStyle: PendingStyle,
     onValueChange: (TextFieldValue) -> Unit,
     onToggleBold: () -> Unit,
@@ -111,7 +117,30 @@ fun RichTextEditorField(
                 Icon(Icons.Filled.Link, contentDescription = "Insert link")
             }
         }
-        val fieldValue = TextFieldValue(annotatedString = runs.toAnnotatedString(MaterialTheme.colorScheme.primary), selection = selection)
+        // The field keeps its own TextFieldValue rather than rebuilding one from [runs] each
+        // composition. Rebuilding dropped the IME's composition range (the underlined
+        // word-in-progress) on every keystroke, and the view-model state arrives a frame late via
+        // collectAsState, so a recomposition could also hand back text from before the latest
+        // keystroke. Either one makes Compose restart the keyboard's input session — Samsung
+        // Keyboard on a slower phone then dropped every 2nd–3rd key typed while it restarted.
+        val incomingText = remember(runs) { RichText.plainTextOf(runs) }
+        var local by remember { mutableStateOf(TextFieldValue(incomingText, selection)) }
+        var sentEdits by remember { mutableIntStateOf(fieldEdits) }
+        // fieldEdits < sentEdits: state from before our latest keystroke(s), not caught up yet —
+        // ignore it. Otherwise any text difference is a real outside change (prefill, draft
+        // load, bullet toggle, or this field being recreated) and is adopted as-is.
+        val upToDate = fieldEdits >= sentEdits
+        if (upToDate && (fieldEdits > sentEdits || incomingText != local.text)) {
+            sentEdits = fieldEdits
+            local = TextFieldValue(incomingText, selection)
+        }
+        val fieldValue = if (upToDate && incomingText == local.text) {
+            // Styles come from the view model's runs; text, cursor and composition stay the field's own.
+            TextFieldValue(runs.toAnnotatedString(MaterialTheme.colorScheme.primary), local.selection, local.composition)
+        } else {
+            local
+        }
+        val cursor = local.selection
         val interactionSource = remember { MutableInteractionSource() }
         val colors = TextFieldDefaults.colors(
             focusedContainerColor = Color.Transparent,
@@ -124,9 +153,13 @@ fun RichTextEditorField(
         // losing the app's usual field look.
         BasicTextField(
             value = fieldValue,
-            onValueChange = onValueChange,
+            onValueChange = { new ->
+                local = new
+                sentEdits++
+                onValueChange(new)
+            },
             onTextLayout = { layoutResult: TextLayoutResult ->
-                val cursorIndex = selection.end.coerceIn(0, layoutResult.layoutInput.text.length)
+                val cursorIndex = cursor.end.coerceIn(0, layoutResult.layoutInput.text.length)
                 val cursorRect = layoutResult.getCursorRect(cursorIndex)
                 val target = Rect(cursorRect.left, cursorRect.top, cursorRect.right, cursorRect.bottom + cursorMarginPx)
                 coroutineScope.launch { bringIntoViewRequester.bringIntoView(target) }
