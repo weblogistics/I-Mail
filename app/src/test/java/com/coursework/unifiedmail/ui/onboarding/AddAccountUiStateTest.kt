@@ -1,5 +1,6 @@
 package com.coursework.unifiedmail.ui.onboarding
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -47,5 +48,44 @@ class AddAccountUiStateTest {
         // Guards against a bug class in the opposite direction: a stale SUCCESS surviving a field
         // being cleared out shouldn't let Save through with incomplete data either.
         assertFalse(complete.copy(password = "", connectionStatus = ConnectionCheckStatus.SUCCESS).canSave)
+    }
+
+    private fun typed(text: String, start: AddAccountUiState = AddAccountUiState()): AddAccountUiState =
+        (1..text.length).fold(start) { state, n -> state.withEmailAddress(text.take(n)) }
+
+    @Test
+    fun `typing an address keystroke by keystroke ends on its full domain`() {
+        val state = typed("me@example.com")
+        assertEquals("me@example.com", state.username)
+        assertEquals("imap.example.com", state.imapHost)
+        assertEquals("smtp.example.com", state.smtpHost)
+    }
+
+    @Test
+    fun `no guess while the domain is still incomplete`() {
+        assertEquals("", typed("me@example.").imapHost)
+        assertEquals("", typed("me@example.c").imapHost)
+    }
+
+    @Test
+    fun `servers and username edited by hand are left alone`() {
+        val edited = typed("me@example.com").copy(imapHost = "mail.example.com", username = "me")
+        val after = edited.withEmailAddress("me@example.org")
+        assertEquals("mail.example.com", after.imapHost)
+        assertEquals("smtp.example.com", after.smtpHost)
+        assertEquals("me", after.username)
+    }
+
+    @Test
+    fun `backspacing past the domain takes the stale guess back`() {
+        val state = typed("me@example.com").withEmailAddress("me@")
+        assertEquals("", state.imapHost)
+        assertEquals("", state.smtpHost)
+    }
+
+    @Test
+    fun `changing a guessed field resets a passed connection test`() {
+        val passed = typed("me@example.com").copy(connectionStatus = ConnectionCheckStatus.SUCCESS)
+        assertEquals(ConnectionCheckStatus.IDLE, passed.withEmailAddress("me@example.org").connectionStatus)
     }
 }

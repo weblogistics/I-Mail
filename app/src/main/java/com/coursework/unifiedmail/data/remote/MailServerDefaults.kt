@@ -52,7 +52,10 @@ object MailServerDefaults {
      */
     fun guessForEmail(emailAddress: String): ServerGuess? {
         val domain = emailAddress.substringAfter('@', missingDelimiterValue = "").trim().lowercase()
-        if (domain.isEmpty() || !domain.contains('.')) return null
+        // Wait for something that looks like a whole domain — "example." or "example.c" while
+        // the address is still being typed would otherwise produce "imap.example." guesses.
+        val tld = domain.substringAfterLast('.', missingDelimiterValue = "")
+        if (tld.length < 2 || !tld.all { it.isLetter() } || domain.startsWith('.')) return null
         knownProviders[domain]?.let { return it }
         return ServerGuess(
             imapHost = "imap.$domain",

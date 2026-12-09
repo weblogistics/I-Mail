@@ -36,6 +36,10 @@ data class AddAccountUiState(
     val connectionMessage: String? = null,
     val isSaving: Boolean = false,
     val savedAccountId: String? = null,
+    // What withEmailAddress last filled in automatically — lets it tell "still showing our own
+    // guess" (keep it following the address) from "edited by hand" (leave it alone).
+    val autoUsername: String? = null,
+    val autoServers: MailServerDefaults.ServerGuess? = null,
 ) {
     /** Enough entered to attempt [AddAccountViewModel.testConnection] — doesn't require having passed one yet. */
     val canTestConnection: Boolean
@@ -71,30 +75,7 @@ class AddAccountViewModel @Inject constructor(
 
     fun onDisplayNameChange(value: String) = _uiState.update { it.copy(displayName = value) }
 
-    /**
-     * Best-effort autodiscovery: fills in host/port/security (and username, if still blank) from
-     * the email domain — see MailServerDefaults. Only while both host fields are still blank, so
-     * typing further into an address never clobbers host details the user already entered or
-     * edited by hand.
-     */
-    fun onEmailAddressChange(value: String) {
-        _uiState.update { current ->
-            if (current.imapHost.isNotBlank() || current.smtpHost.isNotBlank()) {
-                return@update current.copy(emailAddress = value)
-            }
-            val guess = MailServerDefaults.guessForEmail(value) ?: return@update current.copy(emailAddress = value)
-            current.copy(
-                emailAddress = value,
-                username = current.username.ifBlank { value },
-                imapHost = guess.imapHost,
-                imapPort = guess.imapPort.toString(),
-                imapSecurity = guess.imapSecurity,
-                smtpHost = guess.smtpHost,
-                smtpPort = guess.smtpPort.toString(),
-                smtpSecurity = guess.smtpSecurity,
-            ).invalidateConnectionCheck()
-        }
-    }
+    fun onEmailAddressChange(value: String) = _uiState.update { it.withEmailAddress(value) }
 
     fun onUsernameChange(value: String) = _uiState.update { it.copy(username = value).invalidateConnectionCheck() }
     fun onPasswordChange(value: String) = _uiState.update { it.copy(password = value).invalidateConnectionCheck() }
@@ -184,3 +165,52 @@ class AddAccountViewModel @Inject constructor(
         }
     }
 }
+
+/**
+ * Best-effort autodiscovery: fills in username and host/port/security from the email domain
+ * (see MailServerDefaults) as the address is typed. Each keeps following the address for as long
+ * as it still holds what was last filled in automatically — the first guess used to stick, so
+ * typing "me@example.com" froze the servers at whatever the address looked like when its first
+ * dot was typed ("imap.example."). Once the user edits a field by hand it's left alone.
+ */
+internal fun AddAccountUiState.withEmailAddress(value: String): AddAccountUiState {
+    val email = value.trim()
+    var next = copy(emailAddress = value)
+    var changed = false
+
+    if (username.isBlank() || username == autoUsername) {
+        next = next.copy(username = email, autoUsername = email)
+        changed = changed || username != email
+    }
+
+    val serversUntouched = (imapHost.isBlank() && smtpHost.isBlank()) || autoServers?.let(::showsServers) == true
+    if (serversUntouched) {
+        val guess = MailServerDefaults.guessForEmail(email)
+        next = if (guess != null) {
+            next.copy(
+                imapHost = guess.imapHost,
+                imapPort = guess.imapPort.toString(),
+                imapSecurity = guess.imapSecurity,
+                smtpHost = guess.smtpHost,
+                smtpPort = guess.smtpPort.toString(),
+                smtpSecurity = guess.smtpSecurity,
+                autoServers = guess,
+            )
+        } else {
+            // Address no longer gives a usable domain (e.g. backspaced past it) — take back the
+            // stale guess rather than leave servers for a domain the address no longer names.
+            next.copy(imapHost = "", smtpHost = "", autoServers = null)
+        }
+        changed = changed || next.imapHost != imapHost || next.smtpHost != smtpHost
+    }
+
+    return if (changed && next.connectionStatus != ConnectionCheckStatus.IDLE) {
+        next.copy(connectionStatus = ConnectionCheckStatus.IDLE, connectionMessage = null)
+    } else {
+        next
+    }
+}
+
+private fun AddAccountUiState.showsServers(guess: MailServerDefaults.ServerGuess): Boolean =
+    imapHost == guess.imapHost && imapPort == guess.imapPort.toString() && imapSecurity == guess.imapSecurity &&
+        smtpHost == guess.smtpHost && smtpPort == guess.smtpPort.toString() && smtpSecurity == guess.smtpSecurity
