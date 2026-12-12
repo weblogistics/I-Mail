@@ -11,7 +11,9 @@ import com.coursework.unifiedmail.data.remote.DownloadedAttachment
 import com.coursework.unifiedmail.data.remote.ImapAttachmentInfo
 import com.coursework.unifiedmail.data.remote.ImapFetchResult
 import com.coursework.unifiedmail.data.remote.ImapFolderInfo
+import com.coursework.unifiedmail.data.remote.ImapMessageFlags
 import com.coursework.unifiedmail.data.remote.ImapMessageInfo
+import com.coursework.unifiedmail.data.remote.TrashRescue
 import com.coursework.unifiedmail.testutil.FakeAccountRepository
 import com.coursework.unifiedmail.testutil.FakeAppSettingsProvider
 import com.coursework.unifiedmail.testutil.FakeAttachmentCache
@@ -938,5 +940,101 @@ class MailRepositoryTest {
         repository.flushOutbox()
 
         assertEquals(0, imapClient.appendedMessages.size)
+    }
+
+    private fun addFolders(vararg names: String) {
+        imapClient.foldersResult = Result.success(names.map { ImapFolderInfo(it, it) })
+        for (name in names) folderDao.folders["$accountId|$name"] = FolderEntity(id = "$accountId|$name", accountId = accountId, fullName = name, displayName = name)
+    }
+
+    private fun serverFlags(read: Boolean = false, flagged: Boolean = false) =
+        ImapFetchResult(emptyList(), 1, presentUids = listOf(1L), serverFlags = mapOf(1L to ImapMessageFlags(read, flagged, false)))
+
+    @Test
+    fun `messages marked deleted elsewhere vanish locally and are moved to Trash`() = runTest {
+        addFolders("INBOX", "Trash", "Deleted Items", "Projects", "Sent", "[Gmail]/All Mail")
+        messageDao.messages.add(fakeMessageEntity(1))
+        messageDao.messages.add(fakeMessageEntity(2))
+        imapClient.messagesResult = Result.success(ImapFetchResult(emptyList(), 2, presentUids = listOf(2L), deletedUids = listOf(1L)))
+
+        repository.syncAccount(accountId)
+
+        assertEquals(listOf(2L), messageDao.messages.map { it.uid })
+        assertEquals(listOf("INBOX" to TrashRescue("Trash", listOf("Deleted Items"), listOf("Projects"))), imapClient.moveDeletedRequests)
+    }
+
+    @Test
+    fun `messages marked deleted in a trash or drafts folder are only hidden`() = runTest {
+        addFolders("INBOX", "Trash", "Deleted Items", "Drafts")
+        imapClient.messagesResult = Result.success(ImapFetchResult(emptyList(), 2, presentUids = emptyList(), deletedUids = listOf(1L)))
+
+        for (folder in listOf("Trash", "Deleted Items", "Drafts")) {
+            messageDao.messages.add(fakeMessageEntity(1, folderKey = folder))
+            repository.syncFolder(accountId, folder)
+            assertTrue(messageDao.messages.isEmpty())
+        }
+        assertTrue(imapClient.moveDeletedRequests.isEmpty())
+    }
+
+    @Test
+    fun `a failed move to Trash doesn't fail the sync`() = runTest {
+        addFolders("INBOX", "Trash")
+        imapClient.messagesResult = Result.success(ImapFetchResult(emptyList(), 2, presentUids = emptyList(), deletedUids = listOf(1L)))
+        imapClient.moveDeletedResult = Result.failure(IOException("full"))
+        assertTrue(repository.syncAccount(accountId) is SyncOutcome.Success)
+    }
+
+    @Test
+    fun `read and flagged changes made elsewhere reach cached messages, both ways`() = runTest {
+        addFolders("INBOX")
+        messageDao.messages.add(fakeMessageEntity(1))
+
+        imapClient.messagesResult = Result.success(serverFlags(read = true, flagged = true))
+        repository.syncAccount(accountId)
+        assertTrue(messageDao.messages.single().isRead && messageDao.messages.single().isFlagged)
+
+        imapClient.messagesResult = Result.success(serverFlags())
+        repository.syncAccount(accountId)
+        assertFalse(messageDao.messages.single().isRead || messageDao.messages.single().isFlagged)
+    }
+
+    @Test
+    fun `a change made while a sync is reading flags isn't undone by it`() = runTest {
+        addFolders("INBOX")
+        messageDao.messages.add(fakeMessageEntity(1))
+        imapClient.messagesResult = Result.success(serverFlags(read = false))
+        imapClient.fetchHook = { repository.setMessageRead(accountId, MailRepository.INBOX_FOLDER_KEY, 1, isRead = true) }
+
+        repository.syncAccount(accountId)
+        assertTrue(messageDao.messages.single().isRead)
+
+        // The next sync reads flags after that push landed, so now the server's word counts.
+        imapClient.fetchHook = null
+        repository.syncAccount(accountId)
+        assertFalse(messageDao.messages.single().isRead)
+    }
+
+    @Test
+    fun `a change made offline survives a sync and is pushed again`() = runTest {
+        addFolders("INBOX")
+        messageDao.messages.add(fakeMessageEntity(1))
+        imapClient.setSeenFlagResult = Result.failure(IOException("offline"))
+        repository.setMessageRead(accountId, MailRepository.INBOX_FOLDER_KEY, 1, isRead = true)
+        imapClient.setSeenFlagResult = Result.success(Unit)
+        imapClient.lastSeenFlagRequested = null
+        imapClient.messagesResult = Result.success(serverFlags(read = false))
+
+        repository.syncAccount(accountId)
+
+        assertTrue(messageDao.messages.single().isRead)
+        assertEquals(Triple("INBOX", 1L, true), imapClient.lastSeenFlagRequested)
+    }
+
+    @Test
+    fun `moving a message passes on where to rescue marked ones to`() = runTest {
+        addFolders("INBOX", "Trash", "Projects")
+        messageDao.messages.add(fakeMessageEntity(1))
+        repository.moveMessage(accountId, MailRepository.INBOX_FOLDER_KEY, 1, "Projects")
+        assertEquals(TrashRescue("Trash", emptyList(), listOf("Projects")), imapClient.lastMoveRescue)
     }
 }

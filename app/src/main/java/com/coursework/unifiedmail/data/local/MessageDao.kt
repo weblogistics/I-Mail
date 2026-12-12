@@ -46,6 +46,9 @@ data class AccountUnreadCount(val accountId: String, val unreadCount: Int)
 /** Projection for MailRepository.getAutocompleteContacts — the two columns addresses live in, plus the date to rank by recency (see MailRepository.getRecentContacts). */
 data class AddressColumns(val toAddresses: String?, val ccAddresses: String?, val sentDateEpochMillis: Long)
 
+/** Projection for MailRepository.applyServerFlags — just enough of each cached row to spot a changed flag. */
+data class MessageFlagColumns(val id: String, val uid: Long, val isRead: Boolean, val isFlagged: Boolean, val isAnswered: Boolean)
+
 @Dao
 interface MessageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -72,6 +75,9 @@ interface MessageDao {
     /** Lowest cached UID in this folder — the boundary "load older mail" pages backward from. */
     @Query("SELECT MIN(uid) FROM messages WHERE accountId = :accountId AND folderName = :folderName")
     suspend fun getMinUid(accountId: String, folderName: String): Long?
+
+    @Query("SELECT id, uid, isRead, isFlagged, isAnswered FROM messages WHERE accountId = :accountId AND folderName = :folderName")
+    suspend fun getFlags(accountId: String, folderName: String): List<MessageFlagColumns>
 
     @Query("UPDATE messages SET isRead = :isRead WHERE id = :id")
     suspend fun markRead(id: String, isRead: Boolean)

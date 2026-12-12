@@ -13,6 +13,7 @@ import com.coursework.unifiedmail.data.local.FolderDao
 import com.coursework.unifiedmail.data.local.FolderEntity
 import com.coursework.unifiedmail.data.local.MessageDao
 import com.coursework.unifiedmail.data.local.MessageEntity
+import com.coursework.unifiedmail.data.local.MessageFlagColumns
 import com.coursework.unifiedmail.data.local.OutboxAttachmentDao
 import com.coursework.unifiedmail.data.local.OutboxAttachmentEntity
 import com.coursework.unifiedmail.data.local.OutboxDao
@@ -27,6 +28,7 @@ import com.coursework.unifiedmail.data.remote.ImapMessageInfo
 import com.coursework.unifiedmail.data.remote.OutgoingMessage
 import com.coursework.unifiedmail.data.remote.SmtpConfig
 import com.coursework.unifiedmail.data.remote.SmtpSender
+import com.coursework.unifiedmail.data.remote.TrashRescue
 import com.coursework.unifiedmail.data.repository.AccountRepository
 import com.coursework.unifiedmail.data.repository.NewAccount
 import com.coursework.unifiedmail.data.settings.AppSettings
@@ -111,7 +113,7 @@ class FakeImapClient : ImapClient {
         lastSinceUidRequested = sinceUid
         lastSyncWindowDaysRequested = syncWindowDays
         lastKnownUidsRequested = knownUids
-        return messagesResult
+        return messagesResult.also { fetchHook?.invoke() }
     }
 
     override suspend fun moveMessage(
@@ -119,10 +121,25 @@ class FakeImapClient : ImapClient {
         sourceFolderFullName: String,
         uid: Long,
         targetFolderFullName: String,
+        rescue: TrashRescue?,
     ): Result<Unit> {
+        lastMoveRescue = rescue
         lastMoveRequested = Triple(sourceFolderFullName, uid, targetFolderFullName)
         return moveResult
     }
+
+    var lastMoveRescue: TrashRescue? = null
+    var moveDeletedResult: Result<Int> = Result.success(0)
+    val moveDeletedRequests = mutableListOf<Pair<String, TrashRescue>>()
+
+    override suspend fun moveDeletedToTrash(config: ImapConfig, folderFullName: String, rescue: TrashRescue): Result<Int> {
+        moveDeletedRequests += folderFullName to rescue
+        return moveDeletedResult
+    }
+
+    // Runs while a sync's fetch is "in flight" — lets a test change a flag after the server's
+    // flags were read but before the sync applies them.
+    var fetchHook: (suspend () -> Unit)? = null
 
     override suspend fun setSeenFlag(
         config: ImapConfig,
@@ -340,6 +357,10 @@ class FakeMessageDao : MessageDao {
         messages.filter { it.accountId == accountId && it.folderName == folderName }
             .sortedByDescending { it.sentDateEpochMillis ?: 0L }
             .map { AddressColumns(it.toAddresses, it.ccAddresses, it.sentDateEpochMillis ?: 0L) }
+
+    override suspend fun getFlags(accountId: String, folderName: String): List<MessageFlagColumns> =
+        messages.filter { it.accountId == accountId && it.folderName == folderName }
+            .map { MessageFlagColumns(it.id, it.uid, it.isRead, it.isFlagged, it.isAnswered) }
 
     override suspend fun markRead(id: String, isRead: Boolean) {
         val index = messages.indexOfFirst { it.id == id }

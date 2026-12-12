@@ -21,11 +21,13 @@ import com.coursework.unifiedmail.data.local.OutboxStatus
 import com.coursework.unifiedmail.data.remote.DownloadedAttachment
 import com.coursework.unifiedmail.data.remote.ImapClient
 import com.coursework.unifiedmail.data.remote.ImapConfig
+import com.coursework.unifiedmail.data.remote.ImapMessageFlags
 import com.coursework.unifiedmail.data.remote.ImapMessageInfo
 import com.coursework.unifiedmail.data.remote.OutgoingAttachment
 import com.coursework.unifiedmail.data.remote.OutgoingMessage
 import com.coursework.unifiedmail.data.remote.SmtpConfig
 import com.coursework.unifiedmail.data.remote.SmtpSender
+import com.coursework.unifiedmail.data.remote.TrashRescue
 import com.coursework.unifiedmail.data.remote.describeMailError
 import com.coursework.unifiedmail.data.remote.shouldSaveSentCopy
 import com.coursework.unifiedmail.data.settings.AppSettingsProvider
@@ -48,6 +50,7 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 import javax.mail.internet.AddressException
@@ -170,28 +173,64 @@ class MailRepository @Inject constructor(
     // independent and shouldn't block each other).
     private val messageFlagPushMutexes = ConcurrentHashMap<String, Mutex>()
 
-    // The value most recently requested for a given mutex key — checked once a queued push's turn
-    // actually comes up, so a push already superseded by a newer call while it was waiting skips
-    // its now-pointless network round trip instead of still sending a stale value.
-    private val latestIntendedFlagState = ConcurrentHashMap<String, Boolean>()
+    /** A read/flagged change made here that the server hasn't confirmed yet. Compared by identity: each change is its own instance, even back to the same value. */
+    private class LocalFlagChange(val value: Boolean, val push: suspend () -> Unit) {
+        @Volatile var failed = false
+    }
+
+    // The latest unconfirmed change per mutex key. Two jobs: a queued push that finds itself
+    // superseded skips its now-pointless round trip, and a sync never overwrites the local value
+    // with the server's older one (see [localFlagSince]). A failed push stays here, so it's
+    // protected and retried (see [retryFailedFlagPushes]) for as long as the process lives.
+    private val unconfirmedFlagChanges = ConcurrentHashMap<String, LocalFlagChange>()
+
+    // Pushes the server has accepted, each with its place in [flagPushCounter]. A sync that read
+    // the server's flags *before* such a push landed is holding a stale value for that one.
+    private val confirmedFlagChanges = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+    private val flagPushCounter = AtomicLong()
+
+    /** The value a sync must keep for [key] rather than the server's, or null if the server's is current. [sinceCounter] is [flagPushCounter] from before the sync's fetch. */
+    private fun localFlagSince(key: String, sinceCounter: Long): Boolean? =
+        unconfirmedFlagChanges[key]?.value
+            ?: confirmedFlagChanges[key]?.takeIf { (counter, _) -> counter > sinceCounter }?.second
 
     /**
-     * Runs [push] for [value], serialized against any other in-flight push sharing [key] — see
-     * [messageFlagPushMutexes]'s doc for why. Fire-and-forget, same contract as the two callers'
-     * own doc comments: local state is already authoritative by the time this is called, so a
-     * failure here (reported via [onFailure]) doesn't block or undo anything.
+     * Pushes [change], serialized against any other in-flight push sharing [key] — see
+     * [messageFlagPushMutexes]'s doc for why. Local state is already authoritative by the time
+     * this is called, so a failure (reported via [onFailure]) doesn't block or undo anything.
      */
-    private fun pushFlagSerialized(key: String, value: Boolean, onFailure: (Throwable) -> Unit, push: suspend () -> Unit) {
-        latestIntendedFlagState[key] = value
+    private suspend fun pushFlagSerialized(key: String, change: LocalFlagChange, onFailure: (Throwable) -> Unit) {
+        messageFlagPushMutexes.computeIfAbsent(key) { Mutex() }.withLock {
+            if (unconfirmedFlagChanges[key] !== change) return@withLock
+            runCatching { change.push() }
+                .onSuccess {
+                    // Recorded before it stops being "unconfirmed", so there's no gap between
+                    // the two in which a sync would see neither.
+                    confirmedFlagChanges[key] = flagPushCounter.incrementAndGet() to change.value
+                    unconfirmedFlagChanges.remove(key, change)
+                }
+                .onFailure {
+                    change.failed = true
+                    onFailure(it)
+                }
+            // Safe to evict only if nothing newer queued up while the push above was running.
+            val current = unconfirmedFlagChanges[key]
+            if (current == null || current === change) messageFlagPushMutexes.remove(key)
+        }
+    }
+
+    /** Re-sends changes whose push failed (typically made offline), one at a time, once a sync has shown the server is reachable. */
+    private fun retryFailedFlagPushes(accountId: String, folderKey: String, presentUids: Set<Long>) {
+        val prefixes = listOf("seen:", "flagged:").map { "$it${folderId(accountId, folderKey)}|" }
+        val failed = unconfirmedFlagChanges.filter { (key, change) -> change.failed && prefixes.any { key.startsWith(it) } }
+        if (failed.isEmpty()) return
         repositoryScope.launch {
-            messageFlagPushMutexes.computeIfAbsent(key) { Mutex() }.withLock {
-                if (latestIntendedFlagState[key] != value) return@withLock
-                runCatching { push() }.onFailure(onFailure)
-                // Safe to evict only if nothing newer queued up while the push above was running —
-                // re-checked after, not just before, since a competing call could start mid-flight.
-                if (latestIntendedFlagState[key] == value) {
-                    latestIntendedFlagState.remove(key)
-                    messageFlagPushMutexes.remove(key)
+            for ((key, change) in failed) {
+                // Gone from the server since — there's nothing left to push it to.
+                if (key.substringAfterLast('|').toLongOrNull() !in presentUids) {
+                    unconfirmedFlagChanges.remove(key, change)
+                } else {
+                    pushFlagSerialized(key, change, onFailure = {})
                 }
             }
         }
@@ -349,20 +388,23 @@ class MailRepository @Inject constructor(
 
     suspend fun setMessageRead(accountId: String, folderKey: String, uid: Long, isRead: Boolean) {
         val id = messageId(accountId, folderKey, uid)
+        val change = LocalFlagChange(isRead) { pushSeenFlag(accountId, folderKey, uid, isRead) }
+        // Registered before the row changes, so a sync running right now can't undo it.
+        unconfirmedFlagChanges["seen:$id"] = change
         messageDao.markRead(id, isRead)
         // Local state is authoritative for the UI immediately; the server push happens in the
         // background so a toggle-read tap or opening a message doesn't stall on a network round
-        // trip. Best-effort: no retry queue exists yet, so a failure here (offline, server
-        // rejects the flag change, ...) doesn't undo the local change or block anything — but it
+        // trip. Best-effort: a failure here (offline, server rejects the flag change, ...) is
+        // retried by later syncs, and doesn't undo the local change or block anything — but it
         // is surfaced via backgroundSyncErrors (see its doc) so the user at least knows the
         // server never found out, rather than the two silently drifting apart with no indication.
         // Serialized per message (see pushFlagSerialized/messageFlagPushMutexes) against a
         // competing push for the same Seen flag.
-        pushFlagSerialized(
-            key = "seen:$id",
-            value = isRead,
-            onFailure = { _backgroundSyncErrors.tryEmit("Couldn't update read status on the server — ${describeMailError(it)}") },
-        ) { pushSeenFlag(accountId, folderKey, uid, isRead) }
+        repositoryScope.launch {
+            pushFlagSerialized("seen:$id", change) {
+                _backgroundSyncErrors.tryEmit("Couldn't update read status on the server — ${describeMailError(it)}")
+            }
+        }
     }
 
     /** Marks a message as replied-to, locally and (best-effort) on the server — called after a reply successfully sends. */
@@ -395,14 +437,16 @@ class MailRepository @Inject constructor(
 
     suspend fun setMessageFlagged(accountId: String, folderKey: String, uid: Long, isFlagged: Boolean) {
         val id = messageId(accountId, folderKey, uid)
+        val change = LocalFlagChange(isFlagged) { pushFlaggedFlag(accountId, folderKey, uid, isFlagged) }
+        unconfirmedFlagChanges["flagged:$id"] = change
         messageDao.markFlagged(id, isFlagged)
         // Same best-effort background push as setMessageRead — see its comment — serialized
         // against a competing push for the same Flagged flag.
-        pushFlagSerialized(
-            key = "flagged:$id",
-            value = isFlagged,
-            onFailure = { _backgroundSyncErrors.tryEmit("Couldn't flag/unflag on the server — ${describeMailError(it)}") },
-        ) { pushFlaggedFlag(accountId, folderKey, uid, isFlagged) }
+        repositoryScope.launch {
+            pushFlagSerialized("flagged:$id", change) {
+                _backgroundSyncErrors.tryEmit("Couldn't flag/unflag on the server — ${describeMailError(it)}")
+            }
+        }
     }
 
     private suspend fun pushFlaggedFlag(accountId: String, folderKey: String, uid: Long, isFlagged: Boolean) {
@@ -535,6 +579,7 @@ class MailRepository @Inject constructor(
             // sync, so only bother querying it for a folder that's actually synced before.
             val knownUids = if (existingLastUid > 0) messageDao.getUidsForFolder(accountId, folderKey).toSet() else emptySet()
 
+            val flagCounterBeforeFetch = flagPushCounter.get()
             val fetchResult = imapClient.fetchFolderMessages(
                 config = imapConfig,
                 folderFullName = targetFolder.fullName,
@@ -546,8 +591,19 @@ class MailRepository @Inject constructor(
             }
 
             if (fetchResult.messages.isNotEmpty()) {
-                persistMessages(accountId, folderKey, fetchResult.messages)
+                persistMessages(
+                    accountId,
+                    folderKey,
+                    fetchResult.messages.map { info ->
+                        val id = messageId(accountId, folderKey, info.uid)
+                        info.copy(
+                            isRead = localFlagSince("seen:$id", flagCounterBeforeFetch) ?: info.isRead,
+                            isFlagged = localFlagSince("flagged:$id", flagCounterBeforeFetch) ?: info.isFlagged,
+                        )
+                    },
+                )
             }
+            applyServerFlags(accountId, folderKey, fetchResult.serverFlags, flagCounterBeforeFetch)
             folderDao.updateLastSyncedUid(targetFolderId, fetchResult.newLastSyncedUid)
 
             // Prunes local rows for messages deleted/moved on the server via another client.
@@ -556,6 +612,19 @@ class MailRepository @Inject constructor(
             fetchResult.presentUids?.let { presentUids ->
                 messageDao.getIdsMissing(accountId, folderKey, presentUids).forEach { deleteAttachmentsAndCache(it) }
                 messageDao.deleteMissing(accountId, folderKey, presentUids)
+                retryFailedFlagPushes(accountId, folderKey, presentUids.toSet())
+            }
+
+            if (fetchResult.deletedUids.isNotEmpty()) {
+                // Already hidden by the pruning above either way. With nowhere to rescue them to
+                // (see trashRescueFor) they just stay as they are on the server.
+                trashRescueFor(accountId, folderKey)?.let { rescue ->
+                    imapClient.moveDeletedToTrash(imapConfig, targetFolder.fullName, rescue).onFailure {
+                        _backgroundSyncErrors.tryEmit(
+                            "Couldn't move emails deleted in another app to Trash — ${describeMailError(it, imapConfig.host)}",
+                        )
+                    }
+                }
             }
 
             val newMessages = fetchResult.messages
@@ -563,6 +632,52 @@ class MailRepository @Inject constructor(
                 .map { it.toEntity(accountId, folderKey) }
             SyncOutcome.Success(fetchResult.messages.size, newMessages)
         }
+    }
+
+    /**
+     * Brings already-cached messages in line with read/flagged/replied changes made in another
+     * client, except where the user has changed the same flag here and the server doesn't know
+     * yet. "Replied" is only ever added: a best-effort push (see [markAnswered]) may have failed.
+     */
+    private suspend fun applyServerFlags(accountId: String, folderKey: String, serverFlags: Map<Long, ImapMessageFlags>, sinceCounter: Long) {
+        if (serverFlags.isEmpty()) return
+        for (row in messageDao.getFlags(accountId, folderKey)) {
+            val server = serverFlags[row.uid] ?: continue
+            val isRead = localFlagSince("seen:${row.id}", sinceCounter) ?: server.isRead
+            val isFlagged = localFlagSince("flagged:${row.id}", sinceCounter) ?: server.isFlagged
+            if (row.isRead != isRead) messageDao.markRead(row.id, isRead)
+            if (row.isFlagged != isFlagged) messageDao.markFlagged(row.id, isFlagged)
+            if (server.isAnswered && !row.isAnswered) messageDao.markAnswered(row.id, true)
+        }
+    }
+
+    /**
+     * Where messages marked \Deleted in this folder should be moved to, or null if they should
+     * only be hidden:
+     * - in any trash folder, they've been deleted twice — that's another client emptying it;
+     * - in Drafts, they're mostly old revisions a client left behind when re-saving a draft;
+     * - with no Trash folder, there's nowhere to put them.
+     */
+    private suspend fun trashRescueFor(accountId: String, folderKey: String): TrashRescue? {
+        val trashKey = findTrashFolderKey(accountId) ?: return null
+        if (folderKey == trashKey || SpecialFolderKind.TRASH.matches(folderKey) || folderKey.contains("draft", ignoreCase = true)) return null
+
+        val folders = folderDao.getForAccount(accountId)
+        val trash = folders.firstOrNull { localFolderKey(it.fullName) == trashKey } ?: return null
+        val sentKey = findSentFolderKey(accountId)
+        val (otherTrash, others) = folders
+            .filter { it.id != trash.id && localFolderKey(it.fullName) != folderKey }
+            .partition { SpecialFolderKind.TRASH.matches(it.fullName) }
+        return TrashRescue(
+            trashFolderFullName = trash.fullName,
+            otherTrashFolders = otherTrash.map { it.fullName },
+            otherFolders = others.map { it.fullName }.filterNot { name ->
+                // A copy in Sent (mail to yourself) doesn't mean the received one was filed
+                // there, and Gmail's "[Gmail]" folders are views that also hold every message.
+                localFolderKey(name) == sentKey || SpecialFolderKind.SENT.matches(name) ||
+                    name.startsWith("[Gmail]", ignoreCase = true) || name.startsWith("[Google Mail]", ignoreCase = true)
+            },
+        )
     }
 
     /** Shared by [syncFolder] and [loadOlderMessages] — upserts messages plus their attachment metadata. */
@@ -645,7 +760,7 @@ class MailRepository @Inject constructor(
             password = password,
         )
 
-        val result = imapClient.moveMessage(imapConfig, sourceFolder.fullName, uid, targetFolder.fullName)
+        val result = imapClient.moveMessage(imapConfig, sourceFolder.fullName, uid, targetFolder.fullName, trashRescueFor(accountId, folderKey))
         return if (result.isSuccess) {
             removeMessageLocally(accountId, folderKey, uid)
             MoveOutcome.Success(targetFolderKey)

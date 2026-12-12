@@ -1,6 +1,7 @@
 package com.coursework.unifiedmail.data.remote
 
 import com.sun.mail.imap.IMAPFolder
+import com.sun.mail.imap.IMAPStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
@@ -22,8 +23,10 @@ import javax.mail.internet.InternetAddress
 import javax.mail.internet.MimeMessage
 import javax.mail.internet.MimePart
 import javax.mail.internet.MimeUtility
+import javax.mail.search.AndTerm
 import javax.mail.search.BodyTerm
 import javax.mail.search.ComparisonTerm
+import javax.mail.search.FlagTerm
 import javax.mail.search.FromStringTerm
 import javax.mail.search.HeaderTerm
 import javax.mail.search.OrTerm
@@ -73,13 +76,23 @@ data class DownloadedAttachment(
     val bytes: ByteArray,
 )
 
+/** The server's current view of the marks other clients can change on a message already cached here. */
+data class ImapMessageFlags(val isRead: Boolean, val isFlagged: Boolean, val isAnswered: Boolean)
+
 data class ImapFetchResult(
     val messages: List<ImapMessageInfo>,
     val newLastSyncedUid: Long,
     // Every UID currently in the folder, not just newly-fetched ones — lets the caller prune
-    // local rows for messages deleted/moved on the server via another client. Defaults to null
-    // (not reconciled) for callers/tests that don't care about deletions.
+    // local rows for messages deleted/moved on the server via another client. Messages marked
+    // \Deleted are left out (see [deletedUids]), so they're pruned too. Defaults to null (not
+    // reconciled) for callers/tests that don't care about deletions.
     val presentUids: List<Long>? = null,
+    // Messages another client marked \Deleted but never expunged — still in the folder as far as
+    // the server's concerned, deleted as far as the user is. See [DeletedMailRescue].
+    val deletedUids: List<Long> = emptyList(),
+    // Current flags of every message in [presentUids], so read/flagged changes made in another
+    // client reach messages that are already cached — the UID delta never looks at those again.
+    val serverFlags: Map<Long, ImapMessageFlags> = emptyMap(),
     // The subset of [messages] that actually just arrived (UID > sinceUid) — as opposed to an
     // older message [messages] also includes because the out-of-order-UID gap-fill backfilled
     // it (see fetchFolderMessages' gapInfos). Driving a "new mail" notification off every row in
@@ -125,13 +138,27 @@ interface ImapClient {
      * Works on any IMAP server, unlike relying on the optional MOVE extension. The moved
      * message gets a new UID in the destination folder (assigned by the server) — callers
      * should not assume the source [uid] carries over.
+     *
+     * The expunge also clears messages other clients marked \Deleted in the source folder; with
+     * a [rescue], those are moved to Trash first (see [DeletedMailRescue]).
      */
     suspend fun moveMessage(
         config: ImapConfig,
         sourceFolderFullName: String,
         uid: Long,
         targetFolderFullName: String,
+        rescue: TrashRescue? = null,
     ): Result<Unit>
+
+    /**
+     * Moves every message another client marked \Deleted in [folderFullName] to Trash — see
+     * [DeletedMailRescue]. Returns how many were cleared out of the folder.
+     */
+    suspend fun moveDeletedToTrash(
+        config: ImapConfig,
+        folderFullName: String,
+        rescue: TrashRescue,
+    ): Result<Int>
 
     /** Pushes the local read/unread state to the server's \Seen flag. */
     suspend fun setSeenFlag(
@@ -287,12 +314,30 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                         add(FetchProfile.Item.CONTENT_INFO)
                     }
 
+                    // Cheap UID+FLAGS listing of the whole folder, so the caller can prune local
+                    // rows for messages deleted/moved via another client and pick up read/flagged
+                    // changes made there — everything below only ever looks at UID > sinceUid
+                    // otherwise, so neither would ever be noticed. Done first so the fetches below
+                    // can skip anything marked \Deleted (JavaMail hands back these same cached
+                    // Message objects, so checking the flag costs no further round trips).
+                    val allMessages = folder.messages
+                    if (allMessages.isNotEmpty()) {
+                        folder.fetch(
+                            allMessages,
+                            FetchProfile().apply {
+                                add(UIDFolder.FetchProfileItem.UID)
+                                add(FetchProfile.Item.FLAGS)
+                            },
+                        )
+                    }
+                    val (deletedMessages, liveMessages) = allMessages.partition { it.isSet(Flags.Flag.DELETED) }
+
                     val messages: Array<Message> = if (sinceUid <= 0) {
                         val candidates = if (syncWindowDays > 0) {
                             val cutoff = Date(System.currentTimeMillis() - TimeUnit.DAYS.toMillis(syncWindowDays.toLong()))
-                            folder.search(ReceivedDateTerm(ComparisonTerm.GE, cutoff))
+                            folder.search(ReceivedDateTerm(ComparisonTerm.GE, cutoff)).filter { !it.isSet(Flags.Flag.DELETED) }
                         } else {
-                            folder.messages
+                            liveMessages
                         }
                         // IMAP SEARCH/folder.messages order isn't guaranteed newest-first, so sort
                         // by sequence number (ascending = oldest first, same as the old
@@ -310,6 +355,8 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                         emptyArray()
                     } else {
                         folder.getMessagesByUID(sinceUid + 1, UIDFolder.LASTUID)
+                            .filter { !it.isSet(Flags.Flag.DELETED) }
+                            .toTypedArray()
                     }
 
                     if (messages.isNotEmpty()) {
@@ -320,23 +367,14 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                         runCatching { toMessageInfo(folder, message) }.getOrNull()
                     }
 
-                    // Cheap UID-only listing of the whole folder (reuses the already-open
-                    // connection) so the caller can prune local rows for messages that were
-                    // deleted/moved on the server via another client — fetchFolderMessages only
-                    // ever looks at UID > sinceUid otherwise, so a disappearing UID would
-                    // otherwise never be noticed.
-                    val allMessages = folder.messages
-                    if (allMessages.isNotEmpty()) {
-                        folder.fetch(allMessages, FetchProfile().apply { add(UIDFolder.FetchProfileItem.UID) })
-                    }
-                    val presentUids = allMessages.map { folder.getUID(it) }
+                    val serverFlags = liveMessages.associate { folder.getUID(it) to flagsOf(folder, it) }
 
                     // A message added to the mailbox out of normal delivery order (a migration, a
                     // filesystem-level copy onto the server, ...) can end up with a UID that isn't
                     // actually higher than sinceUid, so the delta fetch above never asks for it —
                     // and since it's still present on the server, presentUids-based pruning
                     // doesn't catch it either (that only removes rows for UIDs that are GONE).
-                    // Reusing allMessages here (already open, UID already fetched) rather than a
+                    // Reusing liveMessages here (already open, UID already fetched) rather than a
                     // second IMAP round trip to find them again.
                     //
                     // Bounded below by the lowest UID we already have a local row for
@@ -350,7 +388,7 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                     val gapInfos = if (sinceUid > 0) {
                         val alreadyCovered = knownUids + infos.map { it.uid }
                         val oldestKnownUid = knownUids.minOrNull() ?: 0L
-                        val gapMessages = allMessages.filter { message ->
+                        val gapMessages = liveMessages.filter { message ->
                             val uid = folder.getUID(message)
                             uid > oldestKnownUid && uid !in alreadyCovered
                         }
@@ -365,7 +403,11 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                     ImapFetchResult(
                         messages = infos + gapInfos,
                         newLastSyncedUid = newLastSyncedUid,
-                        presentUids = presentUids,
+                        // infos too: one that arrived after the listing above isn't in it, and
+                        // would be pruned again the moment it was stored.
+                        presentUids = (serverFlags.keys + infos.map { it.uid }).toList(),
+                        deletedUids = deletedMessages.map { folder.getUID(it) },
+                        serverFlags = serverFlags,
                         // Just infos, not gapInfos — gap-filled messages are backfilled *old* mail
                         // the user may well have already seen (and dismissed a notification for)
                         // on another client; they must never count as "newly arrived" again.
@@ -396,7 +438,8 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                 val folder = store.getFolder(folderFullName) as IMAPFolder
                 folder.open(Folder.READ_ONLY)
                 try {
-                    val messages = folder.getMessagesByUID(1, beforeUid - 1)
+                    val older = folder.getMessagesByUID(1, beforeUid - 1)
+                    val messages = (if (older.isEmpty()) older else folder.search(NOT_DELETED, older))
                         .sortedBy { it.messageNumber }
                         .takeLast(limit)
                         .toTypedArray()
@@ -426,10 +469,11 @@ class ImapClientImpl @Inject constructor() : ImapClient {
         sourceFolderFullName: String,
         uid: Long,
         targetFolderFullName: String,
+        rescue: TrashRescue?,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val session = Session.getInstance(MailSessionFactory.imapProperties(config.security))
-            val store = session.getStore(MailSessionFactory.imapProtocol(config.security))
+            val store = session.getStore(MailSessionFactory.imapProtocol(config.security)) as IMAPStore
             store.connect(config.host, config.port, config.username, config.password)
             try {
                 val sourceFolder = store.getFolder(sourceFolderFullName) as IMAPFolder
@@ -437,13 +481,48 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                 try {
                     val message = sourceFolder.getMessageByUID(uid)
                         ?: error("Message no longer exists on the server (uid=$uid)")
+                    // Best effort: failing to tidy up someone else's deletions is no reason to
+                    // refuse this move. expungeOnly below leaves anything unrescued alone.
+                    if (rescue != null) runCatching { DeletedMailRescue.run(store, sourceFolder, rescue, exceptUid = uid) }
+
                     val targetFolder = store.getFolder(targetFolderFullName)
+                    // COPY preserves flags — a message another client marked since the last sync
+                    // would otherwise arrive in the target already deleted.
+                    if (message.isSet(Flags.Flag.DELETED)) message.setFlag(Flags.Flag.DELETED, false)
                     sourceFolder.copyMessages(arrayOf(message), targetFolder)
                     message.setFlag(Flags.Flag.DELETED, true)
-                    sourceFolder.expunge()
+                    if (rescue != null) {
+                        DeletedMailRescue.expungeOnly(store, sourceFolder, listOf(message))
+                    } else {
+                        sourceFolder.expunge()
+                    }
                     Unit
                 } finally {
                     sourceFolder.close(false)
+                }
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    override suspend fun moveDeletedToTrash(
+        config: ImapConfig,
+        folderFullName: String,
+        rescue: TrashRescue,
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            // The longer timeout: a first run can have months of marked messages to work through.
+            val session = Session.getInstance(MailSessionFactory.imapProperties(config.security, MailSessionFactory.SEARCH_READ_TIMEOUT_MS))
+            val store = session.getStore(MailSessionFactory.imapProtocol(config.security)) as IMAPStore
+            store.connect(config.host, config.port, config.username, config.password)
+            try {
+                val folder = store.getFolder(folderFullName) as IMAPFolder
+                folder.open(Folder.READ_WRITE)
+                try {
+                    DeletedMailRescue.run(store, folder, rescue)
+                } finally {
+                    folder.close(false)
                 }
             } finally {
                 store.close()
@@ -540,7 +619,7 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                 val folder = store.getFolder(folderFullName) as IMAPFolder
                 folder.open(Folder.READ_ONLY)
                 try {
-                    val term = OrTerm(arrayOf(SubjectTerm(query), FromStringTerm(query), BodyTerm(query)))
+                    val term = AndTerm(NOT_DELETED, OrTerm(arrayOf(SubjectTerm(query), FromStringTerm(query), BodyTerm(query))))
                     val matches = folder.search(term)
                         .sortedByDescending { it.messageNumber }
                         .take(SERVER_SEARCH_LIMIT)
@@ -581,7 +660,7 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                 val folder = store.getFolder(folderFullName) as IMAPFolder
                 folder.open(Folder.READ_ONLY)
                 try {
-                    val message = folder.search(HeaderTerm("Message-ID", messageIdHeader)).firstOrNull()
+                    val message = folder.search(AndTerm(NOT_DELETED, HeaderTerm("Message-ID", messageIdHeader))).firstOrNull()
                         ?: return@runCatching null
                     val fetchProfile = FetchProfile().apply {
                         add(FetchProfile.Item.ENVELOPE)
@@ -713,7 +792,19 @@ class ImapClientImpl @Inject constructor() : ImapClient {
         return null
     }
 
+    private fun flagsOf(folder: IMAPFolder, message: Message) = ImapMessageFlags(
+        // Many IMAP servers never set \Seen on a message the client just appended to Sent —
+        // "read" doesn't really apply to something the user authored, so for the whole
+        // conversation's thread row to not read as unread just because the user's own reply
+        // sits in it, a Sent-folder copy is always treated as read regardless of the server's
+        // flag. Same name-based heuristic as MailRepository.findSentFolderKey.
+        isRead = message.isSet(Flags.Flag.SEEN) || folder.fullName.contains("sent", ignoreCase = true),
+        isFlagged = message.isSet(Flags.Flag.FLAGGED),
+        isAnswered = message.isSet(Flags.Flag.ANSWERED),
+    )
+
     private fun toMessageInfo(folder: IMAPFolder, message: Message): ImapMessageInfo {
+        val flags = flagsOf(folder, message)
         val from = message.from?.firstOrNull() as? InternetAddress
         val toAddresses = message.getRecipients(Message.RecipientType.TO)
             ?.filterIsInstance<InternetAddress>()
@@ -740,21 +831,14 @@ class ImapClientImpl @Inject constructor() : ImapClient {
             ccAddresses = ccAddresses,
             sentDateEpochMillis = message.sentDate?.time,
             receivedDateEpochMillis = message.receivedDate?.time,
-            // Many IMAP servers never set \Seen on a message the client just appended to Sent —
-            // "read" doesn't really apply to something the user authored, so for the whole
-            // conversation's thread row to not read as unread just because the user's own reply
-            // sits in it, a Sent-folder copy is always treated as read regardless of the server's
-            // flag. Same name-based heuristic as MailRepository.findSentFolderKey, since there's
-            // no dedicated per-account "Sent folder" setting (unlike Trash/Archive/Spam) to check
-            // against instead.
-            isRead = message.flags.contains(Flags.Flag.SEEN) || folder.fullName.contains("sent", ignoreCase = true),
-            isFlagged = message.flags.contains(Flags.Flag.FLAGGED),
+            isRead = flags.isRead,
+            isFlagged = flags.isFlagged,
             hasAttachments = body.attachments.isNotEmpty(),
             bodyPreview = preview,
             bodyText = body.plainText,
             bodyHtml = body.html,
             attachments = body.attachments,
-            isAnswered = message.flags.contains(Flags.Flag.ANSWERED),
+            isAnswered = flags.isAnswered,
         )
     }
 
@@ -988,6 +1072,7 @@ class ImapClientImpl @Inject constructor() : ImapClient {
         .replace(Regex("&amp;", RegexOption.IGNORE_CASE), "&")
 
     private companion object {
+        val NOT_DELETED = FlagTerm(Flags(Flags.Flag.DELETED), false)
         const val BODY_TEXT_MAX_CHARS = 20_000
         const val BODY_HTML_MAX_CHARS = 200_000
         const val BODY_PREVIEW_CHARS = 140
