@@ -14,8 +14,8 @@ android {
         applicationId = "com.coursework.unifiedmail"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.2.0-rc7"
+        versionCode = 9
+        versionName = "0.2.0-rc8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
