@@ -225,6 +225,10 @@ class FakeImapClient : ImapClient {
         return fetchAttachmentResult
     }
 
+    var fetchAllAttachmentsResult: Result<List<DownloadedAttachment>> = Result.success(emptyList())
+
+    override suspend fun fetchAllAttachments(config: ImapConfig, folderFullName: String, uid: Long) = fetchAllAttachmentsResult
+
     var fetchRawHeadersResult: Result<String> = Result.success("")
     var lastFetchRawHeadersRequested: Long? = null
 

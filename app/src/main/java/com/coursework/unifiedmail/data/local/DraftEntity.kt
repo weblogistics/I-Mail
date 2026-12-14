@@ -25,4 +25,9 @@ data class DraftEntity(
     val inReplyToMessageIdHeader: String?,
     val referencesHeader: String?,
     val updatedAtEpochMillis: Long,
+    // Set while attachments from another email (a forward, or one shared from it) haven't been
+    // downloaded into this draft yet, so reopening it fetches them instead of silently losing
+    // them — see AttachmentSource.encode. Attachments already in the draft are outbox_attachments
+    // rows under the draft's id.
+    val pendingAttachments: String? = null,
 )

@@ -10,9 +10,11 @@ import androidx.lifecycle.viewModelScope
 import com.coursework.unifiedmail.data.contacts.DeviceContactsProvider
 import com.coursework.unifiedmail.data.files.AttachmentStorage
 import com.coursework.unifiedmail.data.files.PickedAttachment
+import com.coursework.unifiedmail.data.local.AttachmentEntity
 import com.coursework.unifiedmail.data.local.MessageEntity
 import com.coursework.unifiedmail.data.remote.DownloadedAttachment
 import com.coursework.unifiedmail.data.repository.AccountRepository
+import com.coursework.unifiedmail.data.repository.AttachmentSource
 import com.coursework.unifiedmail.data.repository.ComposeDraft
 import com.coursework.unifiedmail.data.repository.DraftContent
 import com.coursework.unifiedmail.data.repository.EmailContact
@@ -26,6 +28,8 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.util.UUID
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,6 +37,9 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 enum class ComposeMode { NEW, REPLY, REPLY_ALL, FORWARD }
@@ -63,11 +70,17 @@ data class ComposeUiState(
     // new message, and reattached verbatim in send().
     val quotedText: String? = null,
     val attachments: List<PickedAttachment> = emptyList(),
+    // Another email's attachments this one should carry but doesn't have yet. Sending waits until
+    // they've arrived or the user chooses to leave them out, so they can't go missing unnoticed.
+    val pendingAttachments: AttachmentSource? = null,
+    val pendingAttachmentsFailed: Boolean = false,
+    // Files picked from the device that are still being copied in.
+    val filesBeingAdded: Int = 0,
     val isSending: Boolean = false,
     val error: String? = null,
     val sent: Boolean = false,
 ) {
-    val canSend: Boolean get() = to.isNotBlank() && !isSending
+    val canSend: Boolean get() = to.isNotBlank() && !isSending && pendingAttachments == null && filesBeingAdded == 0
 }
 
 @HiltViewModel
@@ -130,6 +143,12 @@ class ComposeViewModel @Inject constructor(
     private var restoredInReplyTo: String? = null
     private var restoredReferences: String? = null
 
+    private var pendingAttachmentsJob: Job? = null
+
+    // An autosave and send() both rewrite this message's saved attachment list, so one mustn't
+    // run in the middle of the other.
+    private val saveMutex = Mutex()
+
     init {
         viewModelScope.launch {
             if (existingDraftId != null) {
@@ -139,7 +158,9 @@ class ComposeViewModel @Inject constructor(
                 val signatureBlock = signatureBlock(account?.signature)
                 if (mode == ComposeMode.NEW) {
                     if (signatureBlock.isNotEmpty()) _uiState.update { it.copy(bodyRuns = RichText.fromPlainText(signatureBlock)) }
-                    if (sourceUid >= 0 && shareAttachmentIndex >= 0) shareAttachment(sourceFolderKey, sourceUid, shareAttachmentIndex)
+                    if (sourceUid >= 0 && shareAttachmentIndex >= 0) {
+                        addAttachmentsFrom(AttachmentSource(sourceFolderKey, sourceUid, shareAttachmentIndex))
+                    }
                     if (shareUris.isNotEmpty()) addAttachments(shareUris)
                     if (shareRecipient != null) _uiState.update { it.copy(to = shareRecipient) }
                 } else if (sourceUid >= 0) {
@@ -147,7 +168,7 @@ class ComposeViewModel @Inject constructor(
                     sourceMessage = source
                     _uiState.update { it.copy(to = "", cc = "", subject = "", bodyRuns = emptyList()) }
                     prefillFromSource(source, account?.emailAddress, signatureBlock)
-                    if (mode == ComposeMode.FORWARD) forwardAttachments(source)
+                    if (mode == ComposeMode.FORWARD) addAttachmentsFrom(AttachmentSource(sourceFolderKey, source.uid))
                 }
             }
         }
@@ -201,6 +222,7 @@ class ComposeViewModel @Inject constructor(
         val draft = mailRepository.getDraft(id) ?: return
         restoredInReplyTo = draft.inReplyToMessageIdHeader
         restoredReferences = draft.referencesHeader
+        val attachments = mailRepository.getDraftAttachments(id)
         _uiState.update {
             it.copy(
                 to = draft.to,
@@ -211,16 +233,20 @@ class ComposeViewModel @Inject constructor(
                 bodyRuns = RichText.fromHtml(draft.bodyHtml),
                 quotedHtml = draft.quotedHtml,
                 quotedText = draft.quotedText,
+                attachments = attachments,
             )
         }
+        draft.pendingAttachments?.let(AttachmentSource::decode)?.let(::addAttachmentsFrom)
     }
 
     /** No-ops for a blank/already-sent draft — an abandoned brand-new compose shouldn't leave a phantom empty row. */
-    private suspend fun autosave(state: ComposeUiState) {
-        if (state.sent) return
+    private suspend fun autosave(state: ComposeUiState) = saveMutex.withLock {
+        // Checked against the live state too: sending may have started while this waited its turn.
+        if (state.sent || _uiState.value.isSending || _uiState.value.sent) return@withLock
         val isBlank = state.to.isBlank() && state.cc.isBlank() && state.bcc.isBlank() &&
-            state.subject.isBlank() && state.bodyRuns.isEmpty()
-        if (isBlank) return
+            state.subject.isBlank() && state.bodyRuns.isEmpty() &&
+            state.attachments.isEmpty() && state.pendingAttachments == null
+        if (isBlank) return@withLock
         mailRepository.saveDraft(
             draftId,
             DraftContent(
@@ -234,6 +260,8 @@ class ComposeViewModel @Inject constructor(
                 quotedText = state.quotedText,
                 inReplyToMessageIdHeader = sourceMessage?.messageIdHeader ?: restoredInReplyTo,
                 referencesHeader = sourceMessage?.messageIdHeader ?: restoredReferences,
+                attachments = state.attachments,
+                pendingAttachments = state.pendingAttachments,
             ),
         )
     }
@@ -299,45 +327,55 @@ class ComposeViewModel @Inject constructor(
         }
     }
 
-    /**
-     * Forwarding carries the original message's attachments along too, not just its body — the
-     * prefill above only ever handled bodyHtml/bodyText, so a forwarded message silently dropped
-     * every file. Reuses an already-cached copy where one exists (the user may have just opened
-     * the attachment from this same message), otherwise downloads it fresh, then copies it into
-     * this draft's own outbox attachment folder exactly as if it had been picked from the device.
-     * A single attachment failing to download doesn't block the rest — the user still gets a
-     * forward with whatever did come through, rather than none of it over one bad file.
-     */
-    private suspend fun forwardAttachments(source: MessageEntity) {
-        for (attachment in mailRepository.getAttachments(accountId, sourceFolderKey, source.uid)) {
-            val cached = attachmentStorage.cachedBytes(attachment.id, attachment.fileName)
-            val downloaded = if (cached != null) {
-                DownloadedAttachment(attachment.fileName, attachment.mimeType, cached)
-            } else {
-                mailRepository.downloadAttachment(accountId, sourceFolderKey, source.uid, attachment.indexInMessage)
-                    .getOrNull() ?: continue
+    /** Starts bringing [source]'s attachments into this message — see [ComposeUiState.pendingAttachments]. */
+    private fun addAttachmentsFrom(source: AttachmentSource) {
+        _uiState.update { it.copy(pendingAttachments = source, pendingAttachmentsFailed = false) }
+        pendingAttachmentsJob = viewModelScope.launch {
+            val picked = runCatching {
+                downloadAttachments(source).map { attachmentStorage.copyDownloadedForOutbox(it, draftId) }
+            }.getOrNull()
+            _uiState.update {
+                when {
+                    // Left out by the user in the meantime.
+                    it.pendingAttachments != source -> it
+                    picked == null -> it.copy(pendingAttachmentsFailed = true)
+                    else -> it.copy(attachments = it.attachments + picked, pendingAttachments = null)
+                }
             }
-            val picked = attachmentStorage.copyDownloadedForOutbox(downloaded, draftId)
-            _uiState.update { it.copy(attachments = it.attachments + picked) }
         }
     }
 
+    fun retryPendingAttachments() {
+        if (_uiState.value.pendingAttachmentsFailed) _uiState.value.pendingAttachments?.let(::addAttachmentsFrom)
+    }
+
+    fun leaveOutPendingAttachments() {
+        _uiState.update { it.copy(pendingAttachments = null, pendingAttachmentsFailed = false) }
+        pendingAttachmentsJob?.cancel()
+    }
+
     /**
-     * Like [forwardAttachments] but for the single attachment the user picked via the
-     * long-press "Share" action on an attachment chip, rather than every attachment on the
-     * source message.
+     * A forward asks the server what the email really contains, since an email cached before some
+     * attachment type was recognized has no record of it. Copies already on this device are the
+     * fallback (the user may have opened the attachments earlier and now be offline) — but only
+     * if they cover every attachment, never a partial set.
      */
-    private suspend fun shareAttachment(folderKey: String, uid: Long, attachmentIndex: Int) {
-        val attachment = mailRepository.getAttachments(accountId, folderKey, uid)
-            .firstOrNull { it.indexInMessage == attachmentIndex } ?: return
-        val cached = attachmentStorage.cachedBytes(attachment.id, attachment.fileName)
-        val downloaded = if (cached != null) {
-            DownloadedAttachment(attachment.fileName, attachment.mimeType, cached)
-        } else {
-            mailRepository.downloadAttachment(accountId, folderKey, uid, attachmentIndex).getOrNull() ?: return
+    private suspend fun downloadAttachments(source: AttachmentSource): List<DownloadedAttachment> {
+        if (source.index == null) {
+            return mailRepository.downloadAllAttachments(accountId, source.folderKey, source.uid).getOrElse { error ->
+                mailRepository.getAttachments(accountId, source.folderKey, source.uid).map { cachedCopyOf(it) ?: throw error }
+            }
         }
-        val picked = attachmentStorage.copyDownloadedForOutbox(downloaded, draftId)
-        _uiState.update { it.copy(attachments = it.attachments + picked) }
+        val attachment = mailRepository.getAttachments(accountId, source.folderKey, source.uid).first { it.indexInMessage == source.index }
+        return listOf(
+            cachedCopyOf(attachment)
+                ?: mailRepository.downloadAttachment(accountId, source.folderKey, source.uid, source.index).getOrThrow(),
+        )
+    }
+
+    private suspend fun cachedCopyOf(attachment: AttachmentEntity): DownloadedAttachment? = withContext(Dispatchers.IO) {
+        attachmentStorage.cachedBytes(attachment.id, attachment.fileName)
+            ?.let { DownloadedAttachment(attachment.fileName, attachment.mimeType, it) }
     }
 
     private fun splitAddresses(addresses: String?): List<String> =
@@ -430,8 +468,17 @@ class ComposeViewModel @Inject constructor(
 
     fun addAttachments(uris: List<Uri>) {
         viewModelScope.launch {
-            val picked = uris.mapNotNull { uri -> attachmentStorage.copyForOutbox(uri, draftId) }
-            _uiState.update { it.copy(attachments = it.attachments + picked) }
+            _uiState.update { it.copy(filesBeingAdded = it.filesBeingAdded + uris.size, error = null) }
+            for (uri in uris) {
+                val picked = runCatching { attachmentStorage.copyForOutbox(uri, draftId) }.getOrNull()
+                _uiState.update {
+                    it.copy(
+                        attachments = it.attachments + listOfNotNull(picked),
+                        filesBeingAdded = it.filesBeingAdded - 1,
+                        error = if (picked == null) "Couldn't attach one of the files — try adding it again" else it.error,
+                    )
+                }
+            }
         }
     }
 
@@ -442,6 +489,7 @@ class ComposeViewModel @Inject constructor(
 
     fun send() {
         val state = _uiState.value
+        if (state.isSending || state.pendingAttachments != null || state.filesBeingAdded > 0) return
         val recipients = state.to.split(",", ";").map { it.trim() }.filter { it.isNotBlank() }
         if (recipients.isEmpty()) {
             _uiState.update { it.copy(error = "Add at least one recipient") }
@@ -478,9 +526,9 @@ class ComposeViewModel @Inject constructor(
                 inReplyToMessageIdHeader = if (isReply) inReplyTo else null,
                 referencesHeader = if (isReply) references else null,
             )
-            mailRepository.queueMessageForSending(accountId, draft, id = draftId)
-            if (state.attachments.isNotEmpty()) {
+            saveMutex.withLock {
                 mailRepository.attachFilesToOutbox(draftId, state.attachments)
+                mailRepository.queueMessageForSending(accountId, draft, id = draftId)
             }
             // Only for a reply composed fresh this session — a resumed draft of a reply only
             // carries the parent's Message-ID header (see restoredInReplyTo), not its

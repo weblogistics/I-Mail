@@ -43,14 +43,13 @@ class ImapClientImplParsingTest {
         return Triple(plainText, html, attachments)
     }
 
-    /** Mirrors [invokeParseBody] for the private, reflection-only download-time counterpart. */
+    /** The part a download of [targetIndex] would fetch — the private, reflection-only counterpart of [invokeParseBody]. */
     private fun invokeFindAttachmentPart(part: Part, targetIndex: Int): Part? {
-        val client = ImapClientImpl()
-        val method = ImapClientImpl::class.java.getDeclaredMethod(
-            "findAttachmentPart", Part::class.java, Int::class.javaPrimitiveType, IntArray::class.java,
-        )
-        method.isAccessible = true
-        return method.invoke(client, part, targetIndex, IntArray(1)) as Part?
+        val parts = ImapClientImpl::class.java.getDeclaredMethod("readParts", Part::class.java)
+            .apply { isAccessible = true }.invoke(ImapClientImpl(), part)
+        @Suppress("UNCHECKED_CAST")
+        val attachments = parts.javaClass.getDeclaredField("attachments").apply { isAccessible = true }.get(parts) as List<Part>
+        return attachments.getOrNull(targetIndex)
     }
 
     @Test
@@ -278,6 +277,58 @@ class ImapClientImplParsingTest {
         val resolved = invokeFindAttachmentPart(message, 0)
 
         assertEquals("notes.pdf", resolved?.fileName)
+    }
+
+    @Test
+    fun `a photo attached by Gmail is an attachment even though it has a Content-ID`() {
+        val message = reparsed {
+            val mixed = MimeMultipart("mixed")
+            mixed.addBodyPart(MimeBodyPart().apply { setContent("<p>Photos!</p>", "text/html; charset=UTF-8") })
+            mixed.addBodyPart(
+                MimeBodyPart().apply {
+                    setContent(byteArrayOf(1, 2, 3, 4), "image/jpeg")
+                    contentID = "<f_abc123>"
+                    fileName = "beach.jpg"
+                    disposition = Part.ATTACHMENT
+                },
+            )
+            mixed.addBodyPart(
+                MimeBodyPart().apply {
+                    setContent(ByteArray(10), "application/pdf")
+                    fileName = "notes.pdf"
+                    disposition = Part.ATTACHMENT
+                },
+            )
+            setContent(mixed)
+        }
+
+        // Last, so notes.pdf keeps the index it was cached under before photos were listed at all.
+        assertEquals(listOf("notes.pdf", "beach.jpg"), invokeParseBody(message).third.map { it.fileName })
+        assertEquals("beach.jpg", invokeFindAttachmentPart(message, 1)?.fileName)
+    }
+
+    @Test
+    fun `an embedded picture too large to show in the body is an attachment rather than lost`() {
+        val message = reparsed {
+            val related = MimeMultipart("related")
+            related.addBodyPart(MimeBodyPart().apply { setContent("<img src=\"cid:big\"><img src=\"cid:small\">", "text/html; charset=UTF-8") })
+            for ((id, size) in listOf("big" to 1_000_000, "small" to 100)) {
+                related.addBodyPart(
+                    MimeBodyPart().apply {
+                        setContent(ByteArray(size), "image/jpeg")
+                        contentID = "<$id>"
+                        fileName = "$id.jpg"
+                    },
+                )
+            }
+            setContent(related)
+        }
+
+        val (_, html, attachments) = invokeParseBody(message)
+
+        assertEquals(listOf("big.jpg"), attachments.map { it.fileName })
+        assertTrue(html!!.contains("<img src=\"data:image/jpeg;base64,"))
+        assertEquals("big.jpg", invokeFindAttachmentPart(message, 0)?.fileName)
     }
 
     @Test

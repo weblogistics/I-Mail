@@ -10,6 +10,7 @@ import java.util.Properties
 internal object MailSessionFactory {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 10_000
+    private const val FETCH_SIZE_BYTES = 256 * 1024
 
     // A server-side SEARCH — especially one that scans message bodies (BodyTerm), not just
     // headers — can legitimately take far longer than a normal folder fetch on a large mailbox.
@@ -39,6 +40,10 @@ internal object MailSessionFactory {
         put("mail.imap.timeout", readTimeoutMs.toString())
         put("mail.imaps.connectiontimeout", CONNECT_TIMEOUT_MS.toString())
         put("mail.imaps.timeout", readTimeoutMs.toString())
+        // JavaMail's default is a separate round trip per 16 KB, which makes a few-megabyte
+        // attachment needlessly slow on a high-latency mobile connection.
+        put("mail.imap.fetchsize", FETCH_SIZE_BYTES.toString())
+        put("mail.imaps.fetchsize", FETCH_SIZE_BYTES.toString())
     }
 
     fun smtpProperties(security: MailSecurity): Properties = Properties().apply {

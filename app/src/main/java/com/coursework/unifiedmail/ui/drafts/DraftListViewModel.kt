@@ -40,7 +40,7 @@ class DraftListViewModel @Inject constructor(
 
     fun deleteDraft(draftId: String) {
         viewModelScope.launch {
-            mailRepository.deleteDraft(draftId)
+            mailRepository.discardDraft(draftId)
         }
     }
 

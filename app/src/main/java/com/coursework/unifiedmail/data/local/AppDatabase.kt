@@ -11,7 +11,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AccountEntity::class, FolderEntity::class, MessageEntity::class, OutboxEntity::class,
         AttachmentEntity::class, OutboxAttachmentEntity::class, DraftEntity::class,
     ],
-    version = 17,
+    version = 18,
     exportSchema = false,
 )
 @TypeConverters(Converters::class)
@@ -43,6 +43,13 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_16_17 = object : Migration(16, 17) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE accounts ADD COLUMN saveSentCopy INTEGER")
+            }
+        }
+
+        /** Lets a draft remember attachments it still has to fetch — see DraftEntity.pendingAttachments. */
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE drafts ADD COLUMN pendingAttachments TEXT")
             }
         }
     }

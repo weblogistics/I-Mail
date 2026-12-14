@@ -1,8 +1,11 @@
 package com.coursework.unifiedmail.data.remote
 
 import com.coursework.unifiedmail.data.local.MailSecurity
+import java.util.Base64
+import javax.mail.internet.MimeBodyPart
 import javax.mail.internet.MimeMultipart
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -36,6 +39,24 @@ class SmtpSenderImplTest {
         // requires least-preferred first), would mean those recipients see nothing useful.
         assertEquals("Hello", alternative.getBodyPart(0).content)
         assertEquals("<p>Hello</p>", alternative.getBodyPart(1).content)
+    }
+
+    @Test
+    fun `pictures in a forwarded body are sent as related parts, not data URIs Outlook won't show`() {
+        val logo = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))
+        val photo = Base64.getEncoder().encodeToString(byteArrayOf(4, 5, 6))
+        val html = "<img src=\"data:image/png;base64,$logo\"><img src=\"data:image/jpeg;base64,$photo\"><img src=\"data:image/png;base64,$logo\">"
+
+        val alternative = sender.buildTextPart("Hello", html).content as MimeMultipart
+        val related = alternative.getBodyPart(1).content as MimeMultipart
+
+        assertTrue(related.contentType.startsWith("multipart/related"))
+        assertEquals(3, related.count)
+        val (logoPart, photoPart) = (1..2).map { related.getBodyPart(it) as MimeBodyPart }
+        fun cid(part: MimeBodyPart) = "cid:" + part.contentID.trim('<', '>')
+        assertEquals("<img src=\"${cid(logoPart)}\"><img src=\"${cid(photoPart)}\"><img src=\"${cid(logoPart)}\">", related.getBodyPart(0).content)
+        assertArrayEquals(byteArrayOf(1, 2, 3), logoPart.inputStream.readBytes())
+        assertArrayEquals(byteArrayOf(4, 5, 6), photoPart.inputStream.readBytes())
     }
 
     // --- send(): the error-handling contract, no fake/mock ---

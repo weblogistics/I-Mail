@@ -3,7 +3,9 @@ package com.coursework.unifiedmail.data.remote
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.Base64
 import java.util.Date
+import java.util.UUID
 import javax.activation.DataHandler
 import javax.inject.Inject
 import javax.mail.Message
@@ -100,10 +102,43 @@ class SmtpSenderImpl @Inject constructor() : SmtpSender {
         if (html != null) {
             val alternative = MimeMultipart("alternative")
             alternative.addBodyPart(MimeBodyPart().apply { setText(body, "UTF-8") })
-            alternative.addBodyPart(MimeBodyPart().apply { setContent(html, "text/html; charset=UTF-8") })
+            alternative.addBodyPart(buildHtmlPart(html))
             setContent(alternative)
         } else {
             setText(body, "UTF-8")
         }
+    }
+
+    /**
+     * Pictures in a forwarded email are held as `data:` URIs (see ImapClientImpl.parseBody), which
+     * Outlook and Gmail refuse to display. They're sent the way every mail client understands
+     * instead: as multipart/related parts the HTML refers to by Content-ID.
+     */
+    private fun buildHtmlPart(html: String): MimeBodyPart {
+        val images = LinkedHashMap<String, MimeBodyPart>()
+        val linkedHtml = DATA_IMAGE.replace(html) { match ->
+            val (mimeType, base64) = match.destructured
+            val image = images[match.value] ?: runCatching {
+                val extension = if (mimeType == "image/jpeg") "jpg" else mimeType.substringAfter('/').substringBefore('+')
+                MimeBodyPart().apply {
+                    dataHandler = DataHandler(ByteArrayDataSource(Base64.getDecoder().decode(base64), mimeType))
+                    contentID = "<${UUID.randomUUID()}@i-mail>"
+                    fileName = "image${images.size + 1}.$extension"
+                    disposition = Part.INLINE
+                }
+            }.getOrNull()?.also { images[match.value] = it }
+            if (image == null) match.value else "cid:" + image.contentID.trim('<', '>')
+        }
+        val htmlPart = MimeBodyPart().apply { setContent(linkedHtml, "text/html; charset=UTF-8") }
+        if (images.isEmpty()) return htmlPart
+        val related = MimeMultipart("related")
+        related.addBodyPart(htmlPart)
+        images.values.forEach(related::addBodyPart)
+        return MimeBodyPart().apply { setContent(related) }
+    }
+
+    private companion object {
+        // Only where it's an attribute or CSS url() value, not if the text happens to mention one.
+        val DATA_IMAGE = Regex("(?<=[\"'(=])data:(image/[A-Za-z0-9.+-]+);base64,([A-Za-z0-9+/=]+)")
     }
 }

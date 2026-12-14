@@ -684,6 +684,43 @@ class MailRepositoryTest {
     }
 
     @Test
+    fun `a draft keeps its attachments, and what it still has to fetch, until it's discarded`() = runTest {
+        val file = java.io.File.createTempFile("photo", ".jpg").apply { writeBytes(byteArrayOf(1, 2, 3)) }
+        val photo = PickedAttachment("photo.jpg", "image/jpeg", 3, file.absolutePath)
+        val source = AttachmentSource("Work|2026/Jobs", uid = 7)
+        val content = DraftContent(
+            accountId = accountId, to = "", cc = "", bcc = "", subject = "Fwd: Hi", bodyHtml = "",
+            attachments = listOf(photo), pendingAttachments = source,
+        )
+
+        // Saved repeatedly while typing — the attachment list is replaced each time, not added to.
+        repeat(2) { repository.saveDraft("draft-1", content) }
+
+        assertEquals(listOf(photo), repository.getDraftAttachments("draft-1"))
+        assertEquals(source, AttachmentSource.decode(repository.getDraft("draft-1")!!.pendingAttachments!!))
+        assertEquals(source.copy(index = 2), AttachmentSource.decode(source.copy(index = 2).encode()))
+
+        repository.discardDraft("draft-1")
+        assertEquals(null, repository.getDraft("draft-1"))
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun `sending a draft keeps its attachments for the outbox, minus any removed before sending`() = runTest {
+        val files = List(2) { java.io.File.createTempFile("photo$it", ".jpg").apply { writeBytes(byteArrayOf(it.toByte())) } }
+        val picked = files.map { PickedAttachment(it.name, "image/jpeg", 1, it.absolutePath) }
+        repository.saveDraft("draft-1", DraftContent(accountId, "a@example.com", "", "", "Hi", "", attachments = picked))
+        files[0].delete()
+
+        repository.attachFilesToOutbox("draft-1", picked.drop(1))
+        repository.queueMessageForSending(accountId, ComposeDraft(to = listOf("a@example.com"), subject = "Hi", body = ""), id = "draft-1")
+        repository.deleteDraft("draft-1")
+
+        assertTrue(repository.flushOutbox())
+        assertEquals(listOf(files[1].name), smtpSender.sentMessages.single().attachments.map { it.fileName })
+    }
+
+    @Test
     fun `saveDraft then getDraft round-trips its content, and deleteDraft removes it`() = runTest {
         val content = DraftContent(accountId = accountId, to = "a@example.com", cc = "", bcc = "", subject = "Hi", bodyHtml = "<b>Hello</b>")
 

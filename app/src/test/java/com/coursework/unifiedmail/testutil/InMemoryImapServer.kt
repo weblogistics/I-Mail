@@ -6,6 +6,7 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.Base64
 import java.util.Collections
 import kotlin.concurrent.thread
 
@@ -16,7 +17,20 @@ import kotlin.concurrent.thread
  * BAD to anything else so a gap shows up as a failure rather than a wrong result.
  */
 class InMemoryImapServer(private val uidPlus: Boolean = true) : Closeable {
-    class Mail(val uid: Long, val messageId: String?, val flags: MutableSet<String>)
+    class Mail(val uid: Long, val messageId: String?, val flags: MutableSet<String>, val parts: List<MailPart> = emptyList())
+
+    /** One part of a multipart/mixed message — an HTML body if [fileName] is null, otherwise a file. */
+    class MailPart(val mimeType: String, val bytes: ByteArray, val fileName: String? = null, val contentId: String? = null) {
+        val encoded: String = Base64.getMimeEncoder().encodeToString(bytes)
+
+        val structure: String get() {
+            val (type, subtype) = mimeType.split("/")
+            val params = if (fileName == null) "(\"CHARSET\" \"utf-8\")" else "(\"NAME\" \"$fileName\")"
+            val lines = if (type == "text") " 1" else ""
+            val disposition = if (fileName == null) "NIL" else "(\"ATTACHMENT\" (\"FILENAME\" \"$fileName\"))"
+            return "(\"$type\" \"$subtype\" $params ${contentId?.let { "\"$it\"" } ?: "NIL"} NIL \"BASE64\" ${encoded.length}$lines NIL $disposition NIL)"
+        }
+    }
 
     class Mailbox {
         val mails = mutableListOf<Mail>()
@@ -44,6 +58,11 @@ class InMemoryImapServer(private val uidPlus: Boolean = true) : Closeable {
     fun add(mailbox: String, messageId: String?, vararg flags: String): Long = synchronized(this) {
         val box = mailboxes.getOrPut(mailbox) { Mailbox() }
         box.uidNext++.also { box.mails += Mail(it, messageId, flags.toMutableSet()) }
+    }
+
+    fun addMultipart(mailbox: String, vararg parts: MailPart): Long = synchronized(this) {
+        val box = mailboxes.getOrPut(mailbox) { Mailbox() }
+        box.uidNext++.also { box.mails += Mail(it, "<m$it@x>", mutableSetOf(), parts.toList()) }
     }
 
     fun createMailbox(name: String) = synchronized(this) { mailboxes.getOrPut(name) { Mailbox() } }
@@ -153,7 +172,7 @@ class InMemoryImapServer(private val uidPlus: Boolean = true) : Closeable {
                             return@synchronized
                         }
                         // Flags travel with the copy, \Deleted included — as real servers do.
-                        for ((_, mail) in select(args.substringBefore(' '))) target.mails += Mail(target.uidNext++, mail.messageId, mail.flags.toMutableSet())
+                        for ((_, mail) in select(args.substringBefore(' '))) target.mails += Mail(target.uidNext++, mail.messageId, mail.flags.toMutableSet(), mail.parts)
                     }
                     "EXPUNGE" -> {
                         val named = if (byUid) select(args).map { it.second } else null
@@ -196,11 +215,17 @@ class InMemoryImapServer(private val uidPlus: Boolean = true) : Closeable {
             val id = mail.messageId?.let { "\"$it\"" } ?: "NIL"
             parts += "ENVELOPE (\"Tue, 01 Dec 2026 10:00:00 +0000\" \"Hi\" $who $who $who NIL NIL NIL NIL $id)"
         }
-        if ("BODYSTRUCTURE" in items) parts += "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"7BIT\" 5 1 NIL NIL NIL)"
-        Regex("BODY(?:\\.PEEK)?\\[([^]]*)](?:<(\\d+)\\.\\d+>)?").find(items)?.let { match ->
+        if ("BODYSTRUCTURE" in items && mail.parts.isNotEmpty()) {
+            parts += "BODYSTRUCTURE (${mail.parts.joinToString("") { it.structure }} \"MIXED\" (\"BOUNDARY\" \"b\") NIL NIL)"
+        } else if ("BODYSTRUCTURE" in items) parts += "BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"utf-8\") NIL NIL \"7BIT\" 5 1 NIL NIL NIL)"
+        Regex("BODY(?:\\.PEEK)?\\[([^]]*)](?:<(\\d+)\\.(\\d+)>)?").find(items)?.let { match ->
             val section = match.groupValues[1]
             val offset = match.groupValues[2]
-            val content = if (section.startsWith("HEADER")) header else "hello".drop(offset.toIntOrNull() ?: 0)
+            val content = if (section.startsWith("HEADER")) header else {
+                (section.toIntOrNull()?.let { mail.parts.getOrNull(it - 1) }?.encoded ?: "hello")
+                    .drop(offset.toIntOrNull() ?: 0)
+                    .take(match.groupValues[3].toIntOrNull() ?: Int.MAX_VALUE)
+            }
             parts += "BODY[$section]${if (offset.isEmpty()) "" else "<$offset>"} {${content.length}}\r\n$content"
         }
         line("* $seq FETCH (${parts.joinToString(" ")})")

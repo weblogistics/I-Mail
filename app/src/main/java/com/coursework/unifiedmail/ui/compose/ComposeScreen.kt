@@ -239,6 +239,16 @@ fun ComposeScreen(
                     }
                 }
             }
+            if (state.pendingAttachments != null || state.filesBeingAdded > 0) {
+                AttachmentProgress(
+                    failed = state.pendingAttachmentsFailed,
+                    // Only another email's attachments can be retried or left out — files picked
+                    // on this device are just a short local copy.
+                    canLeaveOut = state.pendingAttachments != null,
+                    onRetry = viewModel::retryPendingAttachments,
+                    onLeaveOut = viewModel::leaveOutPendingAttachments,
+                )
+            }
             RichTextEditorField(
                 runs = state.bodyRuns,
                 selection = state.bodySelection,
@@ -307,6 +317,26 @@ fun ComposeScreen(
                 Text(text = message, color = MaterialTheme.colorScheme.error)
             }
         }
+    }
+}
+
+/** Explains why Send is unavailable while attachments are still on their way, or couldn't be fetched. */
+@Composable
+private fun AttachmentProgress(failed: Boolean, canLeaveOut: Boolean, onRetry: () -> Unit, onLeaveOut: () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+        modifier = Modifier.fillMaxWidth().padding(vertical = Spacing.xs),
+    ) {
+        if (!failed) CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+        Text(
+            text = if (failed) "Couldn't get the attachments" else "Getting attachments…",
+            style = MaterialTheme.typography.bodyMedium,
+            color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+        )
+        if (failed) TextButton(onClick = onRetry) { Text("Retry") }
+        if (canLeaveOut) TextButton(onClick = onLeaveOut) { Text("Leave out") }
     }
 }
 

@@ -231,6 +231,18 @@ interface ImapClient {
     ): Result<DownloadedAttachment>
 
     /**
+     * Every attachment of one message, over a single connection — for forwarding. Reads what the
+     * message really contains from the server rather than relying on cached attachment rows, which
+     * can predate a change in what counts as an attachment. All or nothing: any part failing to
+     * download fails the whole call, so a caller never mistakes a partial set for a complete one.
+     */
+    suspend fun fetchAllAttachments(
+        config: ImapConfig,
+        folderFullName: String,
+        uid: Long,
+    ): Result<List<DownloadedAttachment>>
+
+    /**
      * Raw RFC822 header block for a message — the "view headers"/"view original" style debugging
      * aid, one line per header in server order. Fetched fresh on demand rather than cached: only
      * the handful of parsed fields actually used elsewhere (From/To/Subject/Message-ID/...) are
@@ -684,7 +696,29 @@ class ImapClientImpl @Inject constructor() : ImapClient {
         folderFullName: String,
         uid: Long,
         attachmentIndex: Int,
-    ): Result<DownloadedAttachment> = withContext(Dispatchers.IO) {
+    ): Result<DownloadedAttachment> = withAttachmentParts(config, folderFullName, uid) { parts ->
+        parts.getOrNull(attachmentIndex)?.let(::download)
+            ?: error("Attachment no longer exists on the server (uid=$uid, index=$attachmentIndex)")
+    }
+
+    override suspend fun fetchAllAttachments(
+        config: ImapConfig,
+        folderFullName: String,
+        uid: Long,
+    ): Result<List<DownloadedAttachment>> = withAttachmentParts(config, folderFullName, uid) { parts -> parts.map(::download) }
+
+    private fun download(part: Part) = DownloadedAttachment(
+        fileName = attachmentFileName(part),
+        mimeType = attachmentMimeType(part),
+        bytes = part.inputStream.use { it.readBytes() },
+    )
+
+    private suspend fun <T> withAttachmentParts(
+        config: ImapConfig,
+        folderFullName: String,
+        uid: Long,
+        block: (List<Part>) -> T,
+    ): Result<T> = withContext(Dispatchers.IO) {
         runCatching {
             val session = Session.getInstance(MailSessionFactory.imapProperties(config.security))
             val store = session.getStore(MailSessionFactory.imapProtocol(config.security))
@@ -695,15 +729,11 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                 try {
                     val message = folder.getMessageByUID(uid)
                         ?: error("Message no longer exists on the server (uid=$uid)")
-                    findAttachmentPart(message, attachmentIndex, IntArray(1))
-                        ?.let { part ->
-                            DownloadedAttachment(
-                                fileName = attachmentFileName(part),
-                                mimeType = attachmentMimeType(part),
-                                bytes = part.inputStream.use { it.readBytes() },
-                            )
-                        }
-                        ?: error("Attachment no longer exists on the server (uid=$uid, index=$attachmentIndex)")
+                    val parts = readParts(message).attachments
+                    // readParts skips parts it can't read; if that was because the connection
+                    // dropped, the list is incomplete rather than genuinely shorter.
+                    if (!folder.isOpen) error("The connection was lost while reading the message")
+                    block(parts)
                 } finally {
                     folder.close(false)
                 }
@@ -764,33 +794,6 @@ class ImapClientImpl @Inject constructor() : ImapClient {
 
     private fun contentIdOf(p: Part): String? =
         (p as? MimePart)?.contentID?.trim('<', '>')?.takeIf { it.isNotBlank() }
-
-    /**
-     * Depth-first walk counting [isAttachmentPart] hits in [counter][0] until reaching
-     * [targetIndex]. Must classify each part exactly like [parseBody]'s walk does — in
-     * particular, a Content-ID'd image is inlined into the HTML there (skipped entirely, not
-     * counted as an attachment), so it has to be skipped here the same way, or this index drifts
-     * from the one [ImapAttachmentInfo] was stored under and a download returns the wrong part.
-     */
-    private fun findAttachmentPart(part: Part, targetIndex: Int, counter: IntArray): Part? {
-        if (!part.isMimeType("multipart/*")) return null
-        val multipart = part.content as Multipart
-        for (i in 0 until multipart.count) {
-            val bodyPart = multipart.getBodyPart(i)
-            val contentId = contentIdOf(bodyPart)
-            when {
-                contentId != null && bodyPart.isMimeType("image/*") -> {
-                    // Inlined into the HTML body at sync time — see parseBody.
-                }
-                isAttachmentPart(bodyPart) -> {
-                    if (counter[0] == targetIndex) return bodyPart
-                    counter[0]++
-                }
-                else -> findAttachmentPart(bodyPart, targetIndex, counter)?.let { return it }
-            }
-        }
-        return null
-    }
 
     private fun flagsOf(folder: IMAPFolder, message: Message) = ImapMessageFlags(
         // Many IMAP servers never set \Seen on a message the client just appended to Sent —
@@ -861,7 +864,12 @@ class ImapClientImpl @Inject constructor() : ImapClient {
         // filename at all — generic "attachment" with no extension leaves nothing for
         // MimeTypeMap to resolve a viewer from, reproducing the "random app chooser" bug already
         // fixed for PDFs with unreliable metadata.
-        return if (part.isMimeType("message/rfc822")) "forwarded-message.eml" else "attachment"
+        return when {
+            part.isMimeType("message/rfc822") -> "forwarded-message.eml"
+            part.isMimeType("image/jpeg") -> "image.jpg"
+            part.isMimeType("image/*") -> "image." + attachmentMimeType(part)?.substringAfter('/')?.substringBefore('+').orEmpty().ifBlank { "png" }
+            else -> "attachment"
+        }
     }
 
     /**
@@ -882,28 +890,27 @@ class ImapClientImpl @Inject constructor() : ImapClient {
             // silently vanishes entirely rather than just failing to render nicely.
             part.isMimeType("message/rfc822")
 
+    /** What a message is made of — see [readParts]. [attachments] is in the order [ImapAttachmentInfo]'s index refers to. */
+    private class MessageParts(val plainText: String?, val html: String?, val inlineImages: Map<String, Part>, val attachments: List<Part>)
+
     /**
      * Walks a (possibly multipart) message once, capturing plain text and HTML independently —
      * a multipart/alternative message commonly has both, and the list preview / plain-text
      * fallback should always prefer the genuine text/plain part rather than an HTML-stripped
-     * derivation of it. Only falls back to stripping HTML when there's no text/plain part at all.
-     * Attachment bytes are never fetched here (kept sync light) — only metadata, in walk order
-     * (that order is [ImapAttachmentInfo]'s index, used to relocate the same part on download).
+     * derivation of it. Used both at sync time ([parseBody]) and at download time
+     * ([withAttachmentParts]), so an attachment's index always means the same part in both.
      *
-     * Inline images (a Content-ID header, referenced from the HTML as `cid:...` — common for
-     * signature logos and forwarded images) are the one exception: their bytes are read
-     * immediately and inlined as `data:` URIs into the returned HTML, since there's no separate
-     * "download this part" step in this UI for something the HTML expects to just render.
-     * Bounded by [MAX_INLINE_IMAGES_TOTAL_BYTES] combined — a message with unusually large
-     * inline images beyond that budget just keeps the unresolved `cid:` reference (same as
-     * before this existed: a broken image icon, not a sync failure).
+     * An image with a Content-ID is only treated as part of the body if the HTML actually shows it
+     * (`cid:...`) and it fits within [MAX_INLINE_IMAGES_TOTAL_BYTES]. Any other is an attachment
+     * like any file: Gmail and others put a Content-ID on ordinary attached photos too, and
+     * going by that header alone made those photos vanish without a trace. They're listed after
+     * the regular attachments so the indexes of already-cached attachment rows don't shift.
      */
-    private fun parseBody(part: Part): ParsedBody {
+    private fun readParts(message: Part): MessageParts {
         var plainText: String? = null
         var html: String? = null
-        val attachments = mutableListOf<ImapAttachmentInfo>()
-        val inlineImages = mutableMapOf<String, Pair<String, ByteArray>>()
-        var inlineImagesBytesUsed = 0L
+        val files = mutableListOf<Part>()
+        val imagesWithId = mutableListOf<Pair<String, Part>>()
 
         fun walk(p: Part) {
             runCatching {
@@ -914,24 +921,8 @@ class ImapClientImpl @Inject constructor() : ImapClient {
                             val bodyPart = multipart.getBodyPart(i)
                             val contentId = contentIdOf(bodyPart)
                             when {
-                                contentId != null && bodyPart.isMimeType("image/*") -> {
-                                    runCatching {
-                                        val bytes = bodyPart.inputStream.use { it.readBytes() }
-                                        if (inlineImagesBytesUsed + bytes.size <= MAX_INLINE_IMAGES_TOTAL_BYTES) {
-                                            inlineImages[contentId] = bodyPart.contentType to bytes
-                                            inlineImagesBytesUsed += bytes.size
-                                        }
-                                    }
-                                }
-                                isAttachmentPart(bodyPart) -> {
-                                    attachments.add(
-                                        ImapAttachmentInfo(
-                                            fileName = attachmentFileName(bodyPart),
-                                            mimeType = attachmentMimeType(bodyPart),
-                                            sizeBytes = runCatching { bodyPart.size.toLong() }.getOrNull()?.takeIf { it >= 0 },
-                                        ),
-                                    )
-                                }
+                                contentId != null && bodyPart.isMimeType("image/*") -> imagesWithId += contentId to bodyPart
+                                isAttachmentPart(bodyPart) -> files += bodyPart
                                 else -> walk(bodyPart)
                             }
                         }
@@ -946,11 +937,59 @@ class ImapClientImpl @Inject constructor() : ImapClient {
             }
             // Best-effort: malformed/unfetchable parts are skipped rather than failing the sync.
         }
+        walk(message)
 
-        walk(part)
-        val effectivePlainText = plainText ?: stripHtml(html)?.take(BODY_TEXT_MAX_CHARS)
-        val effectiveHtml = html?.let { resolveInlineImages(it, inlineImages) }
-        return ParsedBody(effectivePlainText, effectiveHtml, attachments)
+        val shownIds = html?.takeIf { imagesWithId.isNotEmpty() }
+            ?.let { body -> cidPattern(imagesWithId.map { it.first }).findAll(body).map { it.groupValues[1].lowercase() }.toSet() }
+            .orEmpty()
+        val inlineImages = LinkedHashMap<String, Part>()
+        val looseImages = mutableListOf<Part>()
+        var inlineBytes = 0L
+        for ((id, image) in imagesWithId) {
+            val key = id.lowercase()
+            val size = if (key in shownIds && key !in inlineImages) decodedSizeOf(image) else null
+            if (size != null && inlineBytes + size <= MAX_INLINE_IMAGES_TOTAL_BYTES) {
+                inlineImages[key] = image
+                inlineBytes += size
+            } else {
+                looseImages += image
+            }
+        }
+        return MessageParts(plainText, html, inlineImages, files + looseImages)
+    }
+
+    /** From the size the server declares, so deciding whether an image fits doesn't mean downloading it first. Null if it can't be told. */
+    private fun decodedSizeOf(part: Part): Long? = runCatching {
+        val declared = part.size.toLong()
+        when {
+            declared <= 0 -> part.inputStream.use { it.readBytes() }.size.toLong()
+            (part as? MimePart)?.encoding.equals("base64", ignoreCase = true) -> declared * 3 / 4
+            else -> declared
+        }
+    }.getOrNull()
+
+    /**
+     * The message as it gets cached. Attachment bytes are never fetched here (kept sync light) —
+     * only metadata. Images shown in the HTML are the one exception: they're downloaded now and
+     * inlined as `data:` URIs, since there's no separate "download this part" step in this UI for
+     * something the HTML expects to just render.
+     */
+    private fun parseBody(part: Part): ParsedBody {
+        val parts = readParts(part)
+        val images = parts.inlineImages.mapNotNull { (id, image) ->
+            runCatching { id to (image.contentType to image.inputStream.use { it.readBytes() }) }.getOrNull()
+        }.toMap()
+        return ParsedBody(
+            plainText = parts.plainText ?: stripHtml(parts.html)?.take(BODY_TEXT_MAX_CHARS),
+            html = parts.html?.let { resolveInlineImages(it, images) },
+            attachments = parts.attachments.map { attachment ->
+                ImapAttachmentInfo(
+                    fileName = attachmentFileName(attachment),
+                    mimeType = attachmentMimeType(attachment),
+                    sizeBytes = runCatching { attachment.size.toLong() }.getOrNull()?.takeIf { it >= 0 },
+                )
+            },
+        )
     }
 
     /**
@@ -963,20 +1002,21 @@ class ImapClientImpl @Inject constructor() : ImapClient {
      */
     private fun resolveInlineImages(html: String, inlineImages: Map<String, Pair<String, ByteArray>>): String {
         if (inlineImages.isEmpty()) return html
-        val byLowercaseId = inlineImages.mapKeys { (id, _) -> id.lowercase() }
-        // Longest id first: regex alternation matches whichever alternative succeeds first at a
-        // given position, not the longest one — if one Content-ID were a prefix of another (e.g.
-        // "img1" and "img12"), the shorter one matching first would leave the rest of the longer
-        // id's text as a stray literal suffix in the output instead of being replaced.
-        val pattern = Regex(
-            "(?i)cid:(" + inlineImages.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) } + ")",
-        )
-        return pattern.replace(html) { match ->
-            val (contentType, bytes) = byLowercaseId.getValue(match.groupValues[1].lowercase())
+        return cidPattern(inlineImages.keys).replace(html) { match ->
+            val (contentType, bytes) = inlineImages.getValue(match.groupValues[1].lowercase())
             val mimeType = contentType.substringBefore(';').trim().ifBlank { "image/png" }
             "data:$mimeType;base64,${Base64.getEncoder().encodeToString(bytes)}"
         }
     }
+
+    /**
+     * Longest id first: regex alternation matches whichever alternative succeeds first at a
+     * given position, not the longest one — if one Content-ID were a prefix of another (e.g.
+     * "img1" and "img12"), the shorter one matching first would leave the rest of the longer
+     * id's text as a stray literal suffix in the output instead of being replaced.
+     */
+    private fun cidPattern(ids: Collection<String>) =
+        Regex("(?i)cid:(" + ids.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) } + ")")
 
     private fun looksLikeHtml(text: String): Boolean =
         Regex("(?i)</?(html|body|div|span|p|br|table|tr|td|a|img|strong|em|ul|li)\\b").containsMatchIn(text)

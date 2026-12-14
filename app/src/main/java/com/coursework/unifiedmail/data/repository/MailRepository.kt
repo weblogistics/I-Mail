@@ -101,7 +101,25 @@ data class DraftContent(
     val quotedText: String? = null,
     val inReplyToMessageIdHeader: String? = null,
     val referencesHeader: String? = null,
+    val attachments: List<PickedAttachment> = emptyList(),
+    val pendingAttachments: AttachmentSource? = null,
 )
+
+/**
+ * Attachments of an existing email that a new one should carry: all of them for a forward, or just
+ * the one at [index] when a single attachment is shared.
+ */
+data class AttachmentSource(val folderKey: String, val uid: Long, val index: Int? = null) {
+    fun encode(): String = "$uid|${index ?: ""}|$folderKey"
+
+    companion object {
+        // folderKey goes last because it's the only piece that could itself contain the separator.
+        fun decode(value: String): AttachmentSource? {
+            val (uid, index, folderKey) = value.split("|", limit = 3).takeIf { it.size == 3 } ?: return null
+            return AttachmentSource(folderKey, uid.toLongOrNull() ?: return null, index.toIntOrNull())
+        }
+    }
+}
 
 /** One suggestion in the compose screen's address autocomplete — see MailRepository.getAutocompleteContacts. */
 data class EmailContact(val displayName: String?, val address: String) {
@@ -521,6 +539,13 @@ class MailRepository @Inject constructor(
         val (imapConfig, folder) = resolveImapContext(accountId, folderKey)
             ?: return Result.failure(IllegalStateException("Account or folder not found"))
         return imapClient.fetchAttachment(imapConfig, folder.fullName, uid, attachmentIndex)
+    }
+
+    /** See [ImapClient.fetchAllAttachments]. */
+    suspend fun downloadAllAttachments(accountId: String, folderKey: String, uid: Long): Result<List<DownloadedAttachment>> {
+        val (imapConfig, folder) = resolveImapContext(accountId, folderKey)
+            ?: return Result.failure(IllegalStateException("Account or folder not found"))
+        return imapClient.fetchAllAttachments(imapConfig, folder.fullName, uid)
     }
 
     suspend fun syncAccount(accountId: String): SyncOutcome = syncFolder(accountId, INBOX_FOLDER_KEY)
@@ -1029,14 +1054,35 @@ class MailRepository @Inject constructor(
                 inReplyToMessageIdHeader = content.inReplyToMessageIdHeader,
                 referencesHeader = content.referencesHeader,
                 updatedAtEpochMillis = System.currentTimeMillis(),
+                pendingAttachments = content.pendingAttachments?.encode(),
             ),
         )
+        attachFilesToOutbox(draftId, content.attachments)
     }
 
+    /** The files saved with a draft — stored under the same id its outbox row will have once it's sent. */
+    suspend fun getDraftAttachments(draftId: String): List<PickedAttachment> =
+        outboxAttachmentDao.getForOutbox(draftId)
+            .filter { File(it.localFilePath).exists() }
+            .map { PickedAttachment(it.fileName, it.mimeType, it.sizeBytes, it.localFilePath) }
+
+    /** Removes only the draft itself — its attachments now belong to the outbox item it was sent as. To throw a draft away, see [discardDraft]. */
     suspend fun deleteDraft(draftId: String) = draftDao.delete(draftId)
 
-    /** Records files already copied into private storage (see AttachmentStorage.copyForOutbox) against a queued outbox item. */
+    /** Throws a draft away, attachments included (unless it's since been queued for sending under the same id). */
+    suspend fun discardDraft(draftId: String) {
+        draftDao.delete(draftId)
+        if (outboxDao.getById(draftId) == null) deleteOutboxAttachmentFiles(draftId, outboxAttachmentDao.getForOutbox(draftId))
+    }
+
+    /**
+     * Records [files], already copied into private storage (see AttachmentStorage.copyForOutbox),
+     * as everything attached to a draft or outbox item — replacing whatever was recorded before.
+     * Call before [queueMessageForSending]: once the message is queued, a background flush could
+     * otherwise send it in the moment before its attachments are recorded.
+     */
     suspend fun attachFilesToOutbox(outboxId: String, files: List<PickedAttachment>) {
+        outboxAttachmentDao.deleteForOutbox(outboxId)
         if (files.isEmpty()) return
         outboxAttachmentDao.insertAll(
             files.map { file ->
